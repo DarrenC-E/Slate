@@ -12,7 +12,7 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - Types: Photo shoot, Client job (Client + Job), Video project, Long project (month-based), Event or gig (photo + video together).
 - Every project is `Media/  Saves/  Exports/`. Inside `Media` you get sub-folders per type (`ARW, Drone, Phone` for photo; `Camera, Drone, Audio, B-roll, Music, Graphics` for video).
 - Folder names follow `YYYY-MM-DD Short Name`, e.g. `2026-10-08 Dance Recital`, inside `Photography/<year>/` and `Videography/<year>/`.
-- A live preview shows exactly what will be created. "Copy export name" gives `2026-10-08_Dance-Recital_` for your export naming template.
+- A live preview shows exactly what will be created. "Copy Job Name" gives `2026-10-08_Dance-Recital` to paste into Capture One's Export > Job Name, so exports name themselves per shoot.
 - Layouts are editable in the app (one folder per line). Nothing is hard-coded.
 
 **Ingest card**
@@ -28,7 +28,7 @@ Slate only creates folders and copies files. It has no delete, move or rename of
 
 ## Build
 
-Needs macOS 14+ and the Xcode command line tools. No Xcode project.
+Needs macOS 14+ and the Xcode command line tools. No Xcode project. On macOS 26 and later the buttons and sidebar use Apple's Liquid Glass design; older systems get the standard look.
 
 ```
 ./test.sh              # logic tests, uses a scratch folder only

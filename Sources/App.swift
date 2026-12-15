@@ -16,6 +16,19 @@ struct SlateApp: App {
     }
 }
 
+// MARK: - Liquid Glass helpers (macOS 26+), with plain fallbacks for macOS 14-15
+
+extension View {
+    /// The one main action on a screen: prominent glass.
+    @ViewBuilder func primaryAction() -> some View {
+        if #available(macOS 26.0, *) { self.buttonStyle(.glassProminent) } else { self.buttonStyle(.borderedProminent) }
+    }
+    /// Everything else: regular glass.
+    @ViewBuilder func secondaryAction() -> some View {
+        if #available(macOS 26.0, *) { self.buttonStyle(.glass) } else { self.buttonStyle(.bordered) }
+    }
+}
+
 // MARK: - State
 
 final class CancelFlag {
@@ -137,9 +150,9 @@ final class Store: ObservableObject {
         do {
             let r = try Planner.create(plan)
             message = r.created == 0 ? "Already existed. Nothing changed."
-                                     : "Created \(r.created) folder\(r.created == 1 ? "" : "s") in \(plan.folderName)"
-            lastPrefix = plan.exportPrefix
-            copy(plan.exportPrefix)
+                                     : "Created \(r.created) folder\(r.created == 1 ? "" : "s") in \(plan.folderName). Job Name copied for Capture One."
+            lastPrefix = String(plan.exportPrefix.dropLast())
+            copy(lastPrefix)
             for b in r.bases {
                 config.recent.insert(Recent(id: UUID(), path: b.path, date: Date(), typeName: t.name), at: 0)
             }
@@ -176,7 +189,7 @@ struct PreviewTree: View {
         .font(.system(size: 12, design: .monospaced))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06)))
     }
     private func shortPath(_ u: URL) -> String { u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
 }
@@ -205,11 +218,12 @@ struct NewProjectForm: View {
                 PreviewTree(plan: store.currentPlan())
                 HStack {
                     Button("Create folders") { store.create() }
+                        .primaryAction()
                         .keyboardShortcut(.defaultAction)
                         .disabled(store.currentPlan() == nil)
-                    Button("Copy export name") {
-                        if let p = store.currentPlan() { store.copy(p.exportPrefix); store.message = "Copied \(p.exportPrefix)" }
-                    }.disabled(store.currentPlan() == nil)
+                    Button("Copy Job Name") {
+                        if let p = store.currentPlan() { let j = String(p.exportPrefix.dropLast()); store.copy(j); store.message = "Copied \(j) (paste into Capture One > Export > Job Name)" }
+                    }.secondaryAction().disabled(store.currentPlan() == nil)
                 }
                 if !store.message.isEmpty { Text(store.message).font(.caption).foregroundStyle(.secondary) }
             }
@@ -240,7 +254,7 @@ struct MenuView: View {
                 }
             }
             HStack {
-                Button("Open Slate window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+                Button("Open Slate window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }.secondaryAction()
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
@@ -418,14 +432,14 @@ struct IngestView: View {
 
             if store.cards.isEmpty {
                 Text("No camera card found. Put the card in and it shows up here.").foregroundStyle(.secondary)
-                Button("Look again") { store.refreshCards() }
+                Button("Look again") { store.refreshCards() }.secondaryAction()
             } else {
                 HStack {
                     Picker("Card", selection: $store.cardPath) {
                         ForEach(store.cards) { Text($0.name).tag($0.path) }
                     }
                     .onChange(of: store.cardPath) { store.cardFiles = []; store.scanCard() }
-                    Button("Rescan") { store.scanCard() }
+                    Button("Rescan") { store.scanCard() }.secondaryAction()
                 }
                 Text(store.scanning ? "Reading the card…" : store.cardSummary).font(.callout)
 
@@ -449,9 +463,10 @@ struct IngestView: View {
                     Toggle("Eject the card when it finishes cleanly", isOn: $store.ejectAfter)
                     HStack {
                         Button("Start ingest") { store.startIngest() }
+                            .primaryAction()
                             .keyboardShortcut(.defaultAction)
                             .disabled(store.running || store.scanning || store.cardFiles.isEmpty)
-                        if store.running { Button("Stop") { store.cancelIngest() } }
+                        if store.running { Button("Stop") { store.cancelIngest() }.secondaryAction() }
                     }
                 }
                 if store.running {
@@ -462,7 +477,7 @@ struct IngestView: View {
                 if !store.ingestMessage.isEmpty {
                     Text(store.ingestMessage).font(.callout)
                     if !store.lastDest.isEmpty {
-                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting(store.lastDest) }
+                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting(store.lastDest) }.secondaryAction()
                     }
                 }
             }

@@ -22,11 +22,13 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+<key>NSHumanReadableCopyright</key><string>MIT licence</string>
 </dict></plist>
 PL
 # Optional stable signing identity (keeps macOS permission grants across rebuilds): SIGN_ID env or a .sign-id file.
 SIGN_ID="${SIGN_ID:-$(cat .sign-id 2>/dev/null || echo -)}"
-codesign --force --sign "$SIGN_ID" "$APP" 2>/dev/null || codesign --force --sign - "$APP"
+codesign --force --options runtime --sign "$SIGN_ID" "$APP" 2>/dev/null || codesign --force --options runtime --sign - "$APP"
 if [ "${1:-}" = "install" ]; then
   mkdir -p ~/Applications; rm -rf ~/Applications/Slate.app; cp -R "$APP" ~/Applications/
   echo "installed → ~/Applications/Slate.app"
