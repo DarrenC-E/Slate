@@ -1,0 +1,4 @@
+.build/
+.sign-id
+.DS_Store
+NOTES.md

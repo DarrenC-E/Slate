@@ -1,0 +1,493 @@
+// Slate — menu bar + full window project-folder builder for photo and video shoots.
+import SwiftUI
+import AppKit
+
+@main
+struct SlateApp: App {
+    @StateObject private var store = Store()
+    var body: some Scene {
+        Window("Slate", id: "main") {
+            MainView().environmentObject(store).frame(minWidth: 860, minHeight: 560)
+        }
+        MenuBarExtra("Slate", systemImage: "folder.badge.plus") {
+            MenuView().environmentObject(store)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+// MARK: - State
+
+final class CancelFlag {
+    private let lock = NSLock(); private var v = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return v }
+    func set() { lock.lock(); v = true; lock.unlock() }
+    func reset() { lock.lock(); v = false; lock.unlock() }
+}
+
+final class Store: ObservableObject {
+    @Published var config: Config { didSet { Persistence.save(config) } }
+    @Published var typeID: String
+    @Published var name = ""
+    @Published var client = ""
+    @Published var job = ""
+    @Published var date = Date()
+    @Published var medium = "photo"
+    @Published var message = ""
+    @Published var lastPrefix = ""
+
+    // Ingest
+    @Published var page: Page = .new
+    @Published var cards: [Card] = []
+    @Published var cardPath = ""
+    @Published var cardFiles: [CardFile] = []
+    @Published var scanning = false
+    @Published var year = Naming.year(Date())
+    @Published var projectID = ""
+    @Published var photoSub = "ARW"
+    @Published var videoSub = "Camera"
+    @Published var verify = true
+    @Published var ejectAfter = false
+    @Published var running = false
+    @Published var progress = IngestProgress()
+    @Published var ingestMessage = ""
+    @Published var lastDest: [URL] = []
+    private let cancelFlag = CancelFlag()
+
+    init() {
+        let c = Persistence.load()
+        config = c
+        typeID = c.types.first?.id ?? ""
+        let nc = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.refreshCards() }
+        }
+        refreshCards()
+    }
+
+    // MARK: ingest
+    var card: Card? { cards.first { $0.path == cardPath } }
+    var projects: [Project] { Planner.projects(config: config, year: year) }
+    var project: Project? { projects.first { $0.id == projectID } ?? projects.first }
+    var stills: [CardFile] { cardFiles.filter { $0.kind == .still } }
+    var videos: [CardFile] { cardFiles.filter { $0.kind == .video } }
+    var cardSummary: String {
+        let gb = Double(cardFiles.reduce(0) { $0 + $1.size }) / 1_000_000_000
+        return "\(stills.count) photos, \(videos.count) videos, " + String(format: "%.1f GB", gb)
+    }
+
+    func refreshCards() {
+        cards = Ingest.detectCards()
+        if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = [] }
+        if !cardPath.isEmpty && cardFiles.isEmpty { scanCard() }
+    }
+
+    func scanCard() {
+        let path = cardPath
+        guard !path.isEmpty else { cardFiles = []; return }
+        scanning = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let files = Ingest.scan(cardPath: path)
+            DispatchQueue.main.async { guard let self, self.cardPath == path else { return }; self.cardFiles = files; self.scanning = false }
+        }
+    }
+
+    func startIngest() {
+        guard let card, let p = project, !running else { return }
+        let photoDest = (!stills.isEmpty ? p.photo : nil).map { $0.appendingPathComponent("Media/\(photoSub)") }
+        let videoDest = (!videos.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/\(videoSub)") }
+        let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, verify: verify)
+        let files = cardFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
+        let eject = ejectAfter, verified = verify
+        running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var last = Date.distantPast
+            let r = Ingest.run(files: files, options: opts, progress: { pr in
+                if Date().timeIntervalSince(last) > 0.1 { last = Date(); DispatchQueue.main.async { self.progress = pr } }
+            }, cancelled: { self.cancelFlag.value })
+            if r.copied > 0 || r.skipped > 0 { Ingest.appendLog(result: r, cardName: name, verified: verified) }
+            DispatchQueue.main.async {
+                self.running = false; self.lastDest = r.destinations
+                let gb = String(format: "%.1f GB", Double(r.bytes) / 1_000_000_000)
+                var m = r.cancelled ? "Stopped. " : ""
+                m += "Copied \(r.copied) files (\(gb))\(verified ? ", checksum verified" : "")."
+                m += " \(r.skipped) were already there, \(r.conflicts) kept aside as conflicts, \(r.failed.count) failed."
+                if r.unrouted > 0 { m += " \(r.unrouted) files were not copied (this project has no folder for them)." }
+                if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
+                m += "\nThe card was not changed."
+                self.ingestMessage = m
+                if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 {
+                    try? NSWorkspace.shared.unmountAndEjectDevice(at: cardURL)
+                }
+            }
+        }
+    }
+    func cancelIngest() { cancelFlag.set() }
+
+    var type: LayoutType? { config.types.first { $0.id == typeID } }
+
+    func currentPlan() -> Plan? {
+        guard let t = type else { return nil }
+        return Planner.plan(config: config, type: t, medium: medium, date: date, name: name, client: client, job: job)
+    }
+
+    func create() {
+        guard let plan = currentPlan(), let t = type else { return }
+        do {
+            let r = try Planner.create(plan)
+            message = r.created == 0 ? "Already existed. Nothing changed."
+                                     : "Created \(r.created) folder\(r.created == 1 ? "" : "s") in \(plan.folderName)"
+            lastPrefix = plan.exportPrefix
+            copy(plan.exportPrefix)
+            for b in r.bases {
+                config.recent.insert(Recent(id: UUID(), path: b.path, date: Date(), typeName: t.name), at: 0)
+            }
+            config.recent = Array(config.recent.prefix(30))
+            NSWorkspace.shared.activateFileViewerSelecting(r.bases)
+            name = ""; client = ""; job = ""
+        } catch {
+            message = "Could not create: \(error.localizedDescription)"
+        }
+    }
+
+    func copy(_ s: String) {
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s, forType: .string)
+    }
+    func open(_ path: String) { NSWorkspace.shared.open(Planner.expand(path)) }
+}
+
+// MARK: - Shared pieces
+
+struct PreviewTree: View {
+    var plan: Plan?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let plan {
+                ForEach(plan.targets, id: \.self) { t in
+                    Text(shortPath(t.base) + "/").fontWeight(.semibold)
+                    ForEach(t.subfolders, id: \.self) { s in Text("   \(s)/").foregroundStyle(.secondary) }
+                    if t.exists { Text("   already exists, only missing folders get added").foregroundStyle(.orange) }
+                }
+            } else {
+                Text("Type a name to see exactly what will be made.").foregroundStyle(.secondary)
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+    }
+    private func shortPath(_ u: URL) -> String { u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+}
+
+struct NewProjectForm: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Type", selection: $store.typeID) {
+                ForEach(store.config.types) { Text($0.name).tag($0.id) }
+            }
+            if let t = store.type {
+                if !t.note.isEmpty { Text(t.note).font(.caption).foregroundStyle(.secondary) }
+                if t.makes == "choose" {
+                    Picker("Media", selection: $store.medium) {
+                        Text("Photo").tag("photo"); Text("Video").tag("video"); Text("Both").tag("both")
+                    }.pickerStyle(.segmented)
+                }
+                if t.clientJob {
+                    TextField("Client", text: $store.client)
+                    TextField("Job", text: $store.job)
+                } else {
+                    TextField("Short name", text: $store.name)
+                }
+                DatePicker("Date", selection: $store.date, displayedComponents: .date)
+                PreviewTree(plan: store.currentPlan())
+                HStack {
+                    Button("Create folders") { store.create() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(store.currentPlan() == nil)
+                    Button("Copy export name") {
+                        if let p = store.currentPlan() { store.copy(p.exportPrefix); store.message = "Copied \(p.exportPrefix)" }
+                    }.disabled(store.currentPlan() == nil)
+                }
+                if !store.message.isEmpty { Text(store.message).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+    }
+}
+
+// MARK: - Menu bar
+
+struct MenuView: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            NewProjectForm()
+            if let c = store.card {
+                Divider()
+                Button("Ingest card “\(c.name)” (\(store.cardSummary))…") {
+                    store.page = .ingest; openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+            Divider()
+            HStack {
+                Button("Photography") { store.open(store.config.photoRoot) }
+                Button("Videography") { store.open(store.config.videoRoot) }
+                if FileManager.default.fileExists(atPath: Planner.expand("~/Pictures/Photography/Finals - All.savedSearch").path) {
+                    Button("Finals") { store.open("~/Pictures/Photography/Finals - All.savedSearch") }
+                }
+            }
+            HStack {
+                Button("Open Slate window") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+                Spacer()
+                Button("Quit") { NSApp.terminate(nil) }
+            }
+        }
+        .padding(14).frame(width: 380)
+    }
+}
+
+// MARK: - Main window
+
+enum Page: String, CaseIterable, Identifiable {
+    case new = "New project", ingest = "Ingest card", layouts = "Layouts", recent = "Recent", settings = "Settings"
+    var id: String { rawValue }
+    var icon: String {
+        switch self { case .new: "plus.rectangle.on.folder"; case .ingest: "sdcard"; case .layouts: "square.grid.3x1.folder.badge.plus"
+                      case .recent: "clock"; case .settings: "gearshape" }
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        NavigationSplitView {
+            List(Page.allCases, selection: $store.page) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
+                .navigationSplitViewColumnWidth(min: 170, ideal: 190)
+        } detail: {
+            ScrollView {
+                Group {
+                    switch store.page {
+                    case .new: NewProjectForm().frame(maxWidth: 520)
+                    case .ingest: IngestView()
+                    case .layouts: LayoutsEditor()
+                    case .recent: RecentList()
+                    case .settings: SettingsView()
+                    }
+                }.padding(24).frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
+}
+
+struct RecentList: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recent").font(.title2.bold())
+            if store.config.recent.isEmpty { Text("Nothing yet.").foregroundStyle(.secondary) }
+            ForEach(store.config.recent) { r in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text((r.path as NSString).lastPathComponent)
+                        Text(r.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") + " · " + r.typeName)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.path)]) }
+                }
+                Divider()
+            }
+            if !store.config.recent.isEmpty {
+                Button("Clear this list") { store.config.recent = [] }   // list only, never touches folders
+            }
+        }
+    }
+}
+
+struct LinesEditor: View {
+    var title: String
+    @Binding var lines: [String]
+    @State private var text = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline)
+            TextEditor(text: $text)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(height: 170)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.2)))
+            Text("One folder per line. Use / for subfolders.").font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear { text = lines.joined(separator: "\n") }
+        .onChange(of: text) {
+            lines = text.split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+    }
+}
+
+struct LayoutsEditor: View {
+    @EnvironmentObject var store: Store
+    @State private var sel: String = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Layouts").font(.title2.bold())
+            Text("These are the project types in the picker. Changes only affect new projects; nothing on disk is touched.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading) {
+                    ForEach(store.config.types) { t in
+                        Button { sel = t.id } label: {
+                            Text(t.name).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.bordered).tint(sel == t.id ? .accentColor : .gray)
+                    }
+                    Button("Add type") {
+                        let t = LayoutType(id: UUID().uuidString, name: "New type", makes: "photo", clientJob: false, monthOnly: false,
+                                           photoFolders: Defaults.photo, videoFolders: Defaults.video, note: "")
+                        store.config.types.append(t); sel = t.id
+                    }
+                }.frame(width: 160)
+                if let i = store.config.types.firstIndex(where: { $0.id == sel }) {
+                    editor(i).id(sel)
+                } else {
+                    Text("Pick a type on the left.").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { if sel.isEmpty { sel = store.config.types.first?.id ?? "" } }
+    }
+
+    @ViewBuilder private func editor(_ i: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TextField("Name", text: $store.config.types[i].name)
+            Picker("Makes", selection: $store.config.types[i].makes) {
+                Text("Photo folder").tag("photo"); Text("Video folder").tag("video")
+                Text("Photo + video").tag("both"); Text("Ask each time").tag("choose")
+            }
+            Toggle("Client + Job fields (Client - Job)", isOn: $store.config.types[i].clientJob)
+            Toggle("Folder starts YYYY-MM (long projects)", isOn: $store.config.types[i].monthOnly)
+            TextField("Note", text: $store.config.types[i].note)
+            HStack(alignment: .top, spacing: 16) {
+                LinesEditor(title: "Photo folders", lines: $store.config.types[i].photoFolders)
+                LinesEditor(title: "Video folders", lines: $store.config.types[i].videoFolders)
+            }
+            Button("Remove this type from the picker") {
+                store.config.types.remove(at: i); sel = store.config.types.first?.id ?? ""
+                if store.type == nil { store.typeID = store.config.types.first?.id ?? "" }
+            }.disabled(store.config.types.count <= 1)
+        }.frame(maxWidth: 560)
+    }
+}
+
+struct SettingsView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Settings").font(.title2.bold())
+            row("Photography folder", $store.config.photoRoot)
+            row("Videography folder", $store.config.videoRoot)
+            Text("Projects go in <folder>/<year>/YYYY-MM-DD Name/. Year folders are created when needed.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Button("Reset layouts to defaults") { let c = Defaults.make(); store.config.types = c.types }
+            Text("Config file: ~/Library/Application Support/Slate/config.json").font(.caption).foregroundStyle(.secondary)
+        }.frame(maxWidth: 560)
+    }
+    private func row(_ label: String, _ b: Binding<String>) -> some View {
+        HStack {
+            TextField(label, text: b)
+            Button("Choose…") {
+                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
+                if p.runModal() == .OK, let u = p.url { b.wrappedValue = u.path }
+            }
+        }
+    }
+}
+
+// MARK: - Ingest
+
+struct IngestView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Ingest card").font(.title2.bold())
+            Text("Copies a camera card into a project's Media folder and checks every file. The card is never changed.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            if store.cards.isEmpty {
+                Text("No camera card found. Put the card in and it shows up here.").foregroundStyle(.secondary)
+                Button("Look again") { store.refreshCards() }
+            } else {
+                HStack {
+                    Picker("Card", selection: $store.cardPath) {
+                        ForEach(store.cards) { Text($0.name).tag($0.path) }
+                    }
+                    .onChange(of: store.cardPath) { store.cardFiles = []; store.scanCard() }
+                    Button("Rescan") { store.scanCard() }
+                }
+                Text(store.scanning ? "Reading the card…" : store.cardSummary).font(.callout)
+
+                Divider()
+                HStack {
+                    Picker("Year", selection: $store.year) {
+                        ForEach(Planner.years(config: store.config) + (Planner.years(config: store.config).contains(store.year) ? [] : [store.year]), id: \.self) { Text($0).tag($0) }
+                    }.frame(width: 160)
+                }
+                if store.projects.isEmpty {
+                    Text("No projects in \(store.year) yet. Make one on the New project page first.").foregroundStyle(.secondary)
+                    Button("New project…") { store.page = .new }
+                } else {
+                    Picker("Project", selection: $store.projectID) {
+                        ForEach(store.projects) { p in
+                            Text(p.name + (p.photo != nil ? "  📷" : "") + (p.video != nil ? "  🎬" : "")).tag(p.id)
+                        }
+                    }
+                    if let p = store.project { destinationPickers(p) }
+                    Toggle("Check every file with a checksum (recommended, a bit slower)", isOn: $store.verify)
+                    Toggle("Eject the card when it finishes cleanly", isOn: $store.ejectAfter)
+                    HStack {
+                        Button("Start ingest") { store.startIngest() }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(store.running || store.scanning || store.cardFiles.isEmpty)
+                        if store.running { Button("Stop") { store.cancelIngest() } }
+                    }
+                }
+                if store.running {
+                    ProgressView(value: Double(store.progress.bytesDone), total: Double(max(store.progress.bytesTotal, 1)))
+                    Text("\(store.progress.filesDone) of \(store.progress.filesTotal) · \(store.progress.current)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !store.ingestMessage.isEmpty {
+                    Text(store.ingestMessage).font(.callout)
+                    if !store.lastDest.isEmpty {
+                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting(store.lastDest) }
+                    }
+                }
+            }
+        }
+        .onAppear { store.refreshCards() }
+    }
+
+    @ViewBuilder private func destinationPickers(_ p: Project) -> some View {
+        if !store.stills.isEmpty {
+            if p.photo != nil {
+                Picker("Photos go to Media /", selection: $store.photoSub) {
+                    ForEach(Planner.mediaSubfolders(base: p.photo, medium: "photo"), id: \.self) { Text($0).tag($0) }
+                }
+            } else {
+                Text("\(store.stills.count) photos won't be copied: this project has no photo folder.").foregroundStyle(.orange)
+            }
+        }
+        if !store.videos.isEmpty {
+            if p.video != nil {
+                Picker("Videos go to Media /", selection: $store.videoSub) {
+                    ForEach(Planner.mediaSubfolders(base: p.video, medium: "video"), id: \.self) { Text($0).tag($0) }
+                }
+            } else {
+                Text("\(store.videos.count) videos won't be copied: this project has no video folder.").foregroundStyle(.orange)
+            }
+        }
+    }
+}

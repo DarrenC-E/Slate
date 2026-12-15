@@ -1,0 +1,49 @@
+# Slate
+
+A small native Mac app (menu bar + window) for photographers and filmmakers who want every project to start the same way.
+
+Pick a project type, type a name, and Slate builds the dated folder with the same structure every time. When you come back from a shoot, **Ingest card** copies the camera card into that project and checks every file.
+
+![icon](Resources/Slate.iconset/icon_256x256.png)
+
+## What it does
+
+**New project**
+- Types: Photo shoot, Client job (Client + Job), Video project, Long project (month-based), Event or gig (photo + video together).
+- Every project is `Media/  Saves/  Exports/`. Inside `Media` you get sub-folders per type (`ARW, Drone, Phone` for photo; `Camera, Drone, Audio, B-roll, Music, Graphics` for video).
+- Folder names follow `YYYY-MM-DD Short Name`, e.g. `2026-10-08 Dance Recital`, inside `Photography/<year>/` and `Videography/<year>/`.
+- A live preview shows exactly what will be created. "Copy export name" gives `2026-10-08_Dance-Recital_` for your export naming template.
+- Layouts are editable in the app (one folder per line). Nothing is hard-coded.
+
+**Ingest card**
+- Finds mounted cards (Sony, DJI and anything with a `DCIM` folder), counts photos and videos, and copies them into the project and Media sub-folder you pick.
+- SHA-256 check of every copied file (optional), original capture dates kept, progress and Stop.
+- Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there.
+- The card is never changed. Optional eject when everything verified.
+- Writes a one-line note to `Saves/Ingest Log.txt` so you can see what came from which card.
+
+## Safety
+
+Slate only creates folders and copies files. It has no delete, move or rename of your files anywhere. The one thing it removes is its own half-written `.slate-part` temp copy if a transfer is interrupted. The tests run against a scratch folder and check these rules.
+
+## Build
+
+Needs macOS 14+ and the Xcode command line tools. No Xcode project.
+
+```
+./test.sh              # logic tests, uses a scratch folder only
+./build.sh install     # builds and installs ~/Applications/Slate.app
+```
+
+Signing is ad-hoc by default. To keep macOS permission grants across rebuilds, create a local code-signing certificate and put its name in a `.sign-id` file (or set `SIGN_ID`).
+The first time you ingest, macOS asks to let Slate read removable volumes.
+
+The icon is drawn in code: `swift Tools/make-icon.swift Resources/Slate.iconset && iconutil -c icns Resources/Slate.iconset`.
+
+Settings live in `~/Library/Application Support/Slate/config.json`.
+
+## Not built yet
+
+Creating the Capture One catalog or Resolve project automatically, notarisation, GUI undo.
+
+MIT licence.
