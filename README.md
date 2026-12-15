@@ -29,9 +29,21 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - After an ingest it can open that catalog. Importing every new photo is optional and off by default, so you can still pick frames in Capture One's Import window.
 - An existing catalog in `Saves/` is opened, never replaced. macOS asks once to let Slate control Capture One.
 
+**DaVinci Resolve Studio** (if installed)
+- "Make a DaVinci Resolve project" creates a project named like the folder, inside a year folder in your project library, with renders pointed at `Exports/`.
+- After an ingest it can open the project and add the new clips into bins that mirror `Media/`. Clips are referenced where they are; nothing is imported twice.
+- "Save .drp" keeps a copy of the project in `Saves/` (never overwrites an earlier one).
+- An existing project is opened, never replaced. Needs Studio with *External scripting using: Local* (the free edition does not allow outside scripts).
+
 ## Safety
 
 Slate only creates folders and copies files. It has no delete, move or rename of your files anywhere. The one thing it removes is its own half-written `.slate-part` temp copy if a transfer is interrupted. The tests run against a scratch folder and check these rules.
+
+## Download
+
+Grab the zip from the [latest release](../../releases/latest), unzip, and move Slate.app to Applications. Apple Silicon, macOS 14+.
+It is not notarized (no paid Apple developer account), so macOS blocks the first launch: try to open it once, then go to
+**System Settings → Privacy & Security → Security → Open Anyway** (or run `xattr -cr /Applications/Slate.app`).
 
 ## Build
 
@@ -51,6 +63,6 @@ Settings live in `~/Library/Application Support/Slate/config.json`.
 
 ## Not built yet
 
-Creating the Resolve project automatically, notarisation.
+Notarisation.
 
 MIT licence.

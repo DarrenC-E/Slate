@@ -78,6 +78,28 @@ final class Store: ObservableObject {
     @Published var importAll = false          // off: he culls in Capture One's Import window
     @Published var catalogMessage = ""
 
+    // DaVinci Resolve (Studio)
+    let hasResolve = ResolveApp.isInstalled
+    @Published var makeResolve = UserDefaults.standard.object(forKey: "makeResolve") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(makeResolve, forKey: "makeResolve") }
+    }
+    @Published var resolveAfterIngest = UserDefaults.standard.object(forKey: "resolveAfterIngest") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(resolveAfterIngest, forKey: "resolveAfterIngest") }
+    }
+    @Published var resolveMessage = ""
+    private let resolveQueue = DispatchQueue(label: "slate.resolve", qos: .userInitiated)   // one Resolve job at a time
+
+    func resolve(_ project: URL, _ action: ResolveApp.Action) {
+        resolveMessage = "Talking to DaVinci Resolve… (it can take a minute to start)"
+        resolveQueue.async { [weak self] in
+            let text: String
+            do { text = try ResolveApp.run(action, project: project) }
+            catch let f as ResolveApp.Failure { text = f.message }
+            catch { text = "Resolve: \(error.localizedDescription)" }
+            DispatchQueue.main.async { self?.resolveMessage = text }
+        }
+    }
+
     /// Runs off the main thread: Capture One can take a few seconds to start.
     func captureOne(_ project: URL, importMedia: Bool) {
         catalogMessage = "Talking to Capture One…"
@@ -137,7 +159,8 @@ final class Store: ObservableObject {
         let eject = ejectAfter, verified = verify
         let catalogProject = (hasCaptureOne && openAfterIngest && photoDest != nil) ? p.photo : nil
         let importEverything = importAll
-        catalogMessage = ""
+        let resolveProject = (hasResolve && resolveAfterIngest && videoDest != nil) ? p.video : nil
+        catalogMessage = ""; resolveMessage = ""
         running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -158,6 +181,9 @@ final class Store: ObservableObject {
                 self.ingestMessage = m
                 if let catalogProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
                     self.captureOne(catalogProject, importMedia: importEverything)
+                }
+                if let resolveProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
+                    self.resolve(resolveProject, .importMedia)
                 }
                 if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 {
                     try? NSWorkspace.shared.unmountAndEjectDevice(at: cardURL)
@@ -191,6 +217,10 @@ final class Store: ObservableObject {
             catalogMessage = ""
             if hasCaptureOne && makeCatalog, let photo = plan.targets.first(where: { $0.medium == "photo" }) {
                 captureOne(photo.base, importMedia: false)
+            }
+            resolveMessage = ""
+            if hasResolve && makeResolve, let video = plan.targets.first(where: { $0.medium == "video" }) {
+                resolve(video.base, .open)
             }
         } catch {
             message = "Could not create: \(error.localizedDescription)"
@@ -252,6 +282,9 @@ struct NewProjectForm: View {
                 if store.hasCaptureOne && t.makes != "video" && !(t.makes == "choose" && store.medium == "video") {
                     Toggle("Make a Capture One catalog and set its Job Name", isOn: $store.makeCatalog)
                 }
+                if store.hasResolve && (t.makes == "video" || t.makes == "both" || (t.makes == "choose" && store.medium != "photo")) {
+                    Toggle("Make a DaVinci Resolve project", isOn: $store.makeResolve)
+                }
                 HStack {
                     Button("Create folders") { store.create() }
                         .primaryAction()
@@ -263,6 +296,7 @@ struct NewProjectForm: View {
                 }
                 if !store.message.isEmpty { Text(store.message).font(.caption).foregroundStyle(.secondary) }
                 if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.caption).foregroundStyle(.secondary) }
+                if !store.resolveMessage.isEmpty { Text(store.resolveMessage).font(.caption).foregroundStyle(.secondary) }
             }
         }
     }
@@ -339,6 +373,7 @@ struct RecentList: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Recent").font(.title2.bold())
             if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.caption).foregroundStyle(.secondary) }
+            if !store.resolveMessage.isEmpty { Text(store.resolveMessage).font(.caption).foregroundStyle(.secondary) }
             if store.config.recent.isEmpty { Text("Nothing yet.").foregroundStyle(.secondary) }
             ForEach(store.config.recent) { r in
                 HStack {
@@ -350,6 +385,10 @@ struct RecentList: View {
                     Spacer()
                     if store.hasCaptureOne && r.path.hasPrefix(Planner.expand(store.config.photoRoot).path + "/") {
                         Button("Capture One") { store.captureOne(URL(fileURLWithPath: r.path), importMedia: false) }.secondaryAction()
+                    }
+                    if store.hasResolve && r.path.hasPrefix(Planner.expand(store.config.videoRoot).path + "/") {
+                        Button("Resolve") { store.resolve(URL(fileURLWithPath: r.path), .open) }.secondaryAction()
+                        Button("Save .drp") { store.resolve(URL(fileURLWithPath: r.path), .drp) }.secondaryAction()
                     }
                     Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.path)]) }
                 }
@@ -508,6 +547,9 @@ struct IngestView: View {
                             Toggle("Also import every new photo (leave off to pick in Capture One's Import window)", isOn: $store.importAll)
                         }
                     }
+                    if store.hasResolve, store.project?.video != nil {
+                        Toggle("Then open the Resolve project and add the new clips", isOn: $store.resolveAfterIngest)
+                    }
                     HStack {
                         Button("Start ingest") { store.startIngest() }
                             .primaryAction()
@@ -522,6 +564,7 @@ struct IngestView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.callout) }
+                if !store.resolveMessage.isEmpty { Text(store.resolveMessage).font(.callout) }
                 if !store.ingestMessage.isEmpty {
                     Text(store.ingestMessage).font(.callout)
                     if !store.lastDest.isEmpty {

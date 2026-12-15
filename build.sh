@@ -6,7 +6,7 @@ APP=".build/Slate.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/Slate.icns "$APP/Contents/Resources/Slate.icns"
 swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 \
-  -o "$APP/Contents/MacOS/Slate" Sources/Core.swift Sources/Ingest.swift Sources/CaptureOne.swift Sources/App.swift
+  -o "$APP/Contents/MacOS/Slate" Sources/Core.swift Sources/Ingest.swift Sources/CaptureOne.swift Sources/Resolve.swift Sources/App.swift
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -19,8 +19,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleIconFile</key><string>Slate</string>
 <key>NSAppleEventsUsageDescription</key><string>Slate asks Capture One to create and open your shoot's catalog.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Slate reads your camera card to copy the photos and videos into your project.</string>
-<key>CFBundleShortVersionString</key><string>0.3</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>

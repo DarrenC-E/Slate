@@ -114,5 +114,20 @@ let c2 = CaptureOne.catalog(for: shoot)
 check(c2.exists && c2.url.lastPathComponent == "old CAT.cocatalog", "an existing catalog is reused, not duplicated")
 check(CaptureOne.jobName(for: shoot) == "2027-03-09_Dance-Recital", "job name")
 
+// ---- Resolve helpers (no Resolve needed) ----
+let vp = tmp.appendingPathComponent("Videography/2027/2027-03-09 Gig")
+try fm.createDirectory(at: vp.appendingPathComponent("Media/Camera"), withIntermediateDirectories: true)
+try fm.createDirectory(at: vp.appendingPathComponent("Media/Audio"), withIntermediateDirectories: true)
+try fm.createDirectory(at: vp.appendingPathComponent("Saves"), withIntermediateDirectories: true)
+fm.createFile(atPath: vp.appendingPathComponent("Media/Camera/C0001.MP4").path, contents: Data("v".utf8))
+fm.createFile(atPath: vp.appendingPathComponent("Media/Camera/C0001M01.XML").path, contents: Data("x".utf8))
+let man = ResolveApp.manifest(for: vp).components(separatedBy: "\n")
+check(man.contains("Audio\t") && man.contains { $0.hasPrefix("Camera\t") && $0.hasSuffix("C0001.MP4") }, "manifest lists bins and clips")
+check(!man.contains { $0.hasSuffix(".XML") }, "manifest skips sidecars")
+check(ResolveApp.year(of: vp) == "2027", "year from path")
+let d1 = ResolveApp.drpURL(for: vp); check(d1.lastPathComponent == "2027-03-09 Gig.drp", "first .drp name")
+fm.createFile(atPath: d1.path, contents: Data())
+check(ResolveApp.drpURL(for: vp).lastPathComponent != d1.lastPathComponent, "never overwrites an earlier .drp")
+
 try? FileManager.default.removeItem(at: tmp)   // test scratch dir only
 print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED"); exit(failed == 0 ? 0 : 1)
