@@ -6,6 +6,8 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 
 ![icon](Resources/Slate.iconset/icon_256x256.png)
 
+**Status:** early, built for one person's workflow. Card ingest is tested with a simulated card in `./test.sh`; keep your card until you have checked your files.
+
 ## What it does
 
 **New project**
