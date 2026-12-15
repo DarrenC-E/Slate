@@ -104,5 +104,15 @@ Ingest.appendLog(result: i1, cardName: "NO NAME", verified: true)
 check(fm.fileExists(atPath: pbase.appendingPathComponent("Saves/Ingest Log.txt").path), "ingest log written in Saves")
 check(Planner.mediaSubfolders(base: pbase, medium: "photo").contains("ARW"), "media subfolder list")
 
+// ---- Capture One catalog choice (no Capture One needed) ----
+let shoot = tmp.appendingPathComponent("2027-03-09 Dance Recital")
+try fm.createDirectory(at: shoot.appendingPathComponent("Saves"), withIntermediateDirectories: true)
+let c1 = CaptureOne.catalog(for: shoot)
+check(!c1.exists && c1.url.lastPathComponent == "2027-03-09 Dance Recital.cocatalog", "new catalog is named after the folder")
+try fm.createDirectory(at: shoot.appendingPathComponent("Saves/old CAT.cocatalog"), withIntermediateDirectories: true)
+let c2 = CaptureOne.catalog(for: shoot)
+check(c2.exists && c2.url.lastPathComponent == "old CAT.cocatalog", "an existing catalog is reused, not duplicated")
+check(CaptureOne.jobName(for: shoot) == "2027-03-09_Dance-Recital", "job name")
+
 try? FileManager.default.removeItem(at: tmp)   // test scratch dir only
 print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED"); exit(failed == 0 ? 0 : 1)

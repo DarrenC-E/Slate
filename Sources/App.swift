@@ -67,6 +67,29 @@ final class Store: ObservableObject {
     @Published var lastDest: [URL] = []
     private let cancelFlag = CancelFlag()
 
+    // Capture One
+    let hasCaptureOne = CaptureOne.isInstalled
+    @Published var makeCatalog = UserDefaults.standard.object(forKey: "makeCatalog") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(makeCatalog, forKey: "makeCatalog") }
+    }
+    @Published var openAfterIngest = UserDefaults.standard.object(forKey: "openAfterIngest") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(openAfterIngest, forKey: "openAfterIngest") }
+    }
+    @Published var importAll = false          // off: he culls in Capture One's Import window
+    @Published var catalogMessage = ""
+
+    /// Runs off the main thread: Capture One can take a few seconds to start.
+    func captureOne(_ project: URL, importMedia: Bool) {
+        catalogMessage = "Talking to Capture One…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let text: String
+            do { text = try CaptureOne.openOrCreate(project: project, importMedia: importMedia) }
+            catch let f as CaptureOne.Failure { text = f.message }
+            catch { text = "Capture One: \(error.localizedDescription)" }
+            DispatchQueue.main.async { self?.catalogMessage = text }
+        }
+    }
+
     init() {
         let c = Persistence.load()
         config = c
@@ -112,6 +135,9 @@ final class Store: ObservableObject {
         let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, verify: verify)
         let files = cardFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
         let eject = ejectAfter, verified = verify
+        let catalogProject = (hasCaptureOne && openAfterIngest && photoDest != nil) ? p.photo : nil
+        let importEverything = importAll
+        catalogMessage = ""
         running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -130,6 +156,9 @@ final class Store: ObservableObject {
                 if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
                 m += "\nThe card was not changed."
                 self.ingestMessage = m
+                if let catalogProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
+                    self.captureOne(catalogProject, importMedia: importEverything)
+                }
                 if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 {
                     try? NSWorkspace.shared.unmountAndEjectDevice(at: cardURL)
                 }
@@ -159,6 +188,10 @@ final class Store: ObservableObject {
             config.recent = Array(config.recent.prefix(30))
             NSWorkspace.shared.activateFileViewerSelecting(r.bases)
             name = ""; client = ""; job = ""
+            catalogMessage = ""
+            if hasCaptureOne && makeCatalog, let photo = plan.targets.first(where: { $0.medium == "photo" }) {
+                captureOne(photo.base, importMedia: false)
+            }
         } catch {
             message = "Could not create: \(error.localizedDescription)"
         }
@@ -216,6 +249,9 @@ struct NewProjectForm: View {
                 }
                 DatePicker("Date", selection: $store.date, displayedComponents: .date)
                 PreviewTree(plan: store.currentPlan())
+                if store.hasCaptureOne && t.makes != "video" && !(t.makes == "choose" && store.medium == "video") {
+                    Toggle("Make a Capture One catalog and set its Job Name", isOn: $store.makeCatalog)
+                }
                 HStack {
                     Button("Create folders") { store.create() }
                         .primaryAction()
@@ -226,6 +262,7 @@ struct NewProjectForm: View {
                     }.secondaryAction().disabled(store.currentPlan() == nil)
                 }
                 if !store.message.isEmpty { Text(store.message).font(.caption).foregroundStyle(.secondary) }
+                if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.caption).foregroundStyle(.secondary) }
             }
         }
     }
@@ -301,6 +338,7 @@ struct RecentList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Recent").font(.title2.bold())
+            if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.caption).foregroundStyle(.secondary) }
             if store.config.recent.isEmpty { Text("Nothing yet.").foregroundStyle(.secondary) }
             ForEach(store.config.recent) { r in
                 HStack {
@@ -310,6 +348,9 @@ struct RecentList: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if store.hasCaptureOne && r.path.hasPrefix(Planner.expand(store.config.photoRoot).path + "/") {
+                        Button("Capture One") { store.captureOne(URL(fileURLWithPath: r.path), importMedia: false) }.secondaryAction()
+                    }
                     Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.path)]) }
                 }
                 Divider()
@@ -461,6 +502,12 @@ struct IngestView: View {
                     if let p = store.project { destinationPickers(p) }
                     Toggle("Check every file with a checksum (recommended, a bit slower)", isOn: $store.verify)
                     Toggle("Eject the card when it finishes cleanly", isOn: $store.ejectAfter)
+                    if store.hasCaptureOne, store.project?.photo != nil {
+                        Toggle("Then open the Capture One catalog", isOn: $store.openAfterIngest)
+                        if store.openAfterIngest {
+                            Toggle("Also import every new photo (leave off to pick in Capture One's Import window)", isOn: $store.importAll)
+                        }
+                    }
                     HStack {
                         Button("Start ingest") { store.startIngest() }
                             .primaryAction()
@@ -474,6 +521,7 @@ struct IngestView: View {
                     Text("\(store.progress.filesDone) of \(store.progress.filesTotal) · \(store.progress.current)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if !store.catalogMessage.isEmpty { Text(store.catalogMessage).font(.callout) }
                 if !store.ingestMessage.isEmpty {
                     Text(store.ingestMessage).font(.callout)
                     if !store.lastDest.isEmpty {

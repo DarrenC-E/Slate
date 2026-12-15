@@ -24,6 +24,11 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - The card is never changed. Optional eject when everything verified.
 - Writes a one-line note to `Saves/Ingest Log.txt` so you can see what came from which card.
 
+**Capture One** (if installed)
+- "Make a Capture One catalog" creates `Saves/<project>.cocatalog`, points its output at the project (so exports land in `Exports/`), sets the Job Name and sets import to "add in place".
+- After an ingest it can open that catalog. Importing every new photo is optional and off by default, so you can still pick frames in Capture One's Import window.
+- An existing catalog in `Saves/` is opened, never replaced. macOS asks once to let Slate control Capture One.
+
 ## Safety
 
 Slate only creates folders and copies files. It has no delete, move or rename of your files anywhere. The one thing it removes is its own half-written `.slate-part` temp copy if a transfer is interrupted. The tests run against a scratch folder and check these rules.
@@ -46,6 +51,6 @@ Settings live in `~/Library/Application Support/Slate/config.json`.
 
 ## Not built yet
 
-Creating the Capture One catalog or Resolve project automatically, notarisation, GUI undo.
+Creating the Resolve project automatically, notarisation.
 
 MIT licence.
