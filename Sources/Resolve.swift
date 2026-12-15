@@ -25,7 +25,7 @@ enum ResolveApp {
             lines.append("\(bin)\t")
             let files = (fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])?
                 .allObjects as? [URL]) ?? []
-            for f in files.sorted(by: { $0.path < $1.path }) where wanted.contains(f.pathExtension.lowercased()) {
+            for f in files.sorted(by: { $0.path < $1.path }) where wanted.contains(f.pathExtension.lowercased()) && !f.path.contains("/_card/") {
                 lines.append("\(bin)\t\(f.path)")
             }
         }

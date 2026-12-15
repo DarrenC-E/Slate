@@ -18,7 +18,8 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - Layouts are editable in the app (one folder per line). Nothing is hard-coded.
 
 **Ingest card**
-- Finds mounted cards (Sony, DJI and anything with a `DCIM` folder), counts photos and videos, and copies them into the project and Media sub-folder you pick.
+- Finds mounted cards (cameras, drones and audio recorders), counts photos, videos, audio and metadata, and copies them into the project and Media sub-folder you pick. Audio goes to `Media/Audio`.
+- **Keeps the metadata.** Everything on the card is copied. Sidecars (Sony `.XML`, `.XMP`, DJI `.SRT` and so on) stay next to their clip or photo; other camera files keep their folder structure under `_card/`. Only low-res previews and thumbnails are left behind.
 - SHA-256 check of every copied file (optional), original capture dates kept, progress and Stop.
 - Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there.
 - The card is never changed. Optional eject when everything verified.

@@ -129,9 +129,13 @@ final class Store: ObservableObject {
     var project: Project? { projects.first { $0.id == projectID } ?? projects.first }
     var stills: [CardFile] { cardFiles.filter { $0.kind == .still } }
     var videos: [CardFile] { cardFiles.filter { $0.kind == .video } }
+    var audios: [CardFile] { cardFiles.filter { $0.kind == .audio } }
     var cardSummary: String {
         let gb = Double(cardFiles.reduce(0) { $0 + $1.size }) / 1_000_000_000
-        return "\(stills.count) photos, \(videos.count) videos, " + String(format: "%.1f GB", gb)
+        var parts = ["\(stills.count) photos", "\(videos.count) videos"]
+        if !audios.isEmpty { parts.append("\(audios.count) audio") }
+        parts.append("\(cardFiles.filter { $0.kind == .info }.count) metadata files")
+        return parts.joined(separator: ", ") + String(format: ", %.1f GB", gb)
     }
 
     func refreshCards() {
@@ -154,12 +158,13 @@ final class Store: ObservableObject {
         guard let card, let p = project, !running else { return }
         let photoDest = (!stills.isEmpty ? p.photo : nil).map { $0.appendingPathComponent("Media/\(photoSub)") }
         let videoDest = (!videos.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/\(videoSub)") }
-        let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, verify: verify)
+        let audioDest = (!audios.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/Audio") }
+        let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, audioDest: audioDest, verify: verify)
         let files = cardFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
         let eject = ejectAfter, verified = verify
         let catalogProject = (hasCaptureOne && openAfterIngest && photoDest != nil) ? p.photo : nil
         let importEverything = importAll
-        let resolveProject = (hasResolve && resolveAfterIngest && videoDest != nil) ? p.video : nil
+        let resolveProject = (hasResolve && resolveAfterIngest && (videoDest != nil || audioDest != nil)) ? p.video : nil
         catalogMessage = ""; resolveMessage = ""
         running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -174,6 +179,7 @@ final class Store: ObservableObject {
                 let gb = String(format: "%.1f GB", Double(r.bytes) / 1_000_000_000)
                 var m = r.cancelled ? "Stopped. " : ""
                 m += "Copied \(r.copied) files (\(gb))\(verified ? ", checksum verified" : "")."
+                if r.infoCopied > 0 { m += " \(r.infoCopied) of those are metadata files." }
                 m += " \(r.skipped) were already there, \(r.conflicts) kept aside as conflicts, \(r.failed.count) failed."
                 if r.unrouted > 0 { m += " \(r.unrouted) files were not copied (this project has no folder for them)." }
                 if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
@@ -577,6 +583,15 @@ struct IngestView: View {
     }
 
     @ViewBuilder private func destinationPickers(_ p: Project) -> some View {
+        Text("Metadata stays with its clip or photo. Other camera files go in a _card folder.")
+            .font(.caption).foregroundStyle(.secondary)
+        if !store.audios.isEmpty {
+            if p.video != nil {
+                Text("\(store.audios.count) audio files go to Media / Audio.")
+            } else {
+                Text("\(store.audios.count) audio files won't be copied: this project has no video folder.").foregroundStyle(.orange)
+            }
+        }
         if !store.stills.isEmpty {
             if p.photo != nil {
                 Picker("Photos go to Media /", selection: $store.photoSub) {

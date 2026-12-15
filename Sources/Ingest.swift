@@ -1,15 +1,19 @@
-// Ingest: copy a camera card into a project's Media folder, verified, never moving or deleting anything on the card.
-// SAFETY: nothing is ever overwritten. A same-named different file goes to Media/<x>/_conflicts/.
+// Ingest: copy a camera card (or audio recorder) into a project's Media folder, verified, never moving or deleting on the card.
+// Everything on the card is kept, metadata included. Only low-res previews and thumbnails are left behind.
+// SAFETY: nothing is ever overwritten. A same-named different file goes to <folder>/_conflicts/.
 // The only file this ever removes is its own half-written ".slate-part" temp copy.
 import Foundation
 import CryptoKit
 
-enum FileKind { case still, video }
+enum FileKind { case still, video, audio, info }   // info = sidecars and camera metadata
 
 struct CardFile: Hashable {
     var path: String
+    var relPath: String            // path inside the card
     var size: Int64
     var kind: FileKind
+    var follows: String?           // info file that belongs to a clip/photo: that file's relPath
+    var followsKind: FileKind?
     var created: Date
     var modified: Date
     var url: URL { URL(fileURLWithPath: path) }
@@ -24,6 +28,7 @@ struct Card: Identifiable, Hashable {
 struct IngestOptions {
     var photoDest: URL?     // Media/ARW etc. nil = don't copy stills
     var videoDest: URL?
+    var audioDest: URL? = nil
     var verify: Bool        // SHA-256 the copy against what was read from the card
 }
 
@@ -35,6 +40,7 @@ struct IngestProgress {
 
 struct IngestResult {
     var copied = 0, skipped = 0, conflicts = 0, unrouted = 0
+    var infoCopied = 0                  // how many of `copied` were metadata files
     var failed: [String] = []
     var bytes: Int64 = 0
     var cancelled = false
@@ -42,21 +48,56 @@ struct IngestResult {
 }
 
 enum Ingest {
-    static let stillExt: Set<String> = ["arw", "jpg", "jpeg", "hif", "heic", "dng", "raf", "cr2", "cr3", "nef", "orf", "rw2"]
-    static let videoExt: Set<String> = ["mp4", "mov", "mts", "m2ts", "mxf", "avi", "srt"]
-    static let skipDirs: Set<String> = ["SUB", "THMBNL", "GENERAL"]   // Sony proxies and thumbnails
+    static let stillExt: Set<String> = ["arw", "jpg", "jpeg", "hif", "heic", "dng", "raf", "cr2", "cr3", "nef", "orf", "rw2",
+                                        "gpr", "pef", "srw", "3fr", "png", "tif", "tiff", "insp"]
+    static let videoExt: Set<String> = ["mp4", "mov", "mts", "m2ts", "mxf", "avi", "braw", "r3d", "crm", "mkv", "insv", "360"]
+    static let audioExt: Set<String> = ["wav", "bwf", "mp3", "aif", "aiff", "m4a", "flac"]
+    // Left behind on purpose: low-res copies and thumbnails, plus folders the OS puts on cards. Everything else is copied.
+    static let skipDirs: Set<String> = ["SUB", "THMBNL", "System Volume Information", "$RECYCLE.BIN", "LOST.DIR"]
+    static let skipExt: Set<String> = ["thm", "lrv", "lrf"]
 
     static func detectCards() -> [Card] {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.volumeIsRootFileSystemKey, .volumeIsInternalKey]
+        let keys: [URLResourceKey] = [.volumeIsRootFileSystemKey, .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey]
         guard let vols = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else { return [] }
         return vols.compactMap { u in
             let rv = try? u.resourceValues(forKeys: Set(keys))
-            if rv?.volumeIsRootFileSystem == true || rv?.volumeIsInternal == true { return nil }
-            let isCard = fm.fileExists(atPath: u.appendingPathComponent("DCIM").path)
+            if rv?.volumeIsRootFileSystem == true { return nil }
+            // The built-in SD slot reports "internal", so a removable card must still count.
+            let removable = rv?.volumeIsRemovable == true || rv?.volumeIsEjectable == true
+            if rv?.volumeIsInternal == true && !removable { return nil }
+            let camera = fm.fileExists(atPath: u.appendingPathComponent("DCIM").path)
                 || fm.fileExists(atPath: u.appendingPathComponent("PRIVATE/M4ROOT").path)
-            return isCard ? Card(name: u.lastPathComponent, path: u.path) : nil
+            let recorder = !camera && rv?.volumeIsRemovable == true && hasAudio(u)
+            return camera || recorder ? Card(name: u.lastPathComponent, path: u.path) : nil
         }
+    }
+
+    /// Audio recorders have no DCIM folder; look a few levels down for sound files.
+    static func hasAudio(_ root: URL) -> Bool {
+        guard let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return false }
+        var seen = 0
+        for case let u as URL in en {
+            if en.level > 3 { en.skipDescendants(); continue }
+            if audioExt.contains(u.pathExtension.lowercased()) { return true }
+            seen += 1; if seen > 2000 { break }
+        }
+        return false
+    }
+
+    static func kind(ofExtension e: String) -> FileKind {
+        let e = e.lowercased()
+        return stillExt.contains(e) ? .still : videoExt.contains(e) ? .video : audioExt.contains(e) ? .audio : .info
+    }
+
+    /// True when `info` names the same shot as `media`: C0001M01.XML / C0001.MP4 (Sony), DJI_0001.SRT, IMG.XMP, C0001.MP4.xmp
+    static func belongs(info: String, to media: String) -> Bool {
+        let i = (info as NSString).deletingPathExtension.lowercased()
+        let m = (media as NSString).deletingPathExtension.lowercased()
+        if i == m || i == media.lowercased() { return true }
+        guard i.hasPrefix(m + "m") else { return false }
+        let tail = i.dropFirst(m.count + 1)
+        return !tail.isEmpty && tail.allSatisfy(\.isNumber)
     }
 
     static func scan(cardPath: String) -> [CardFile] {
@@ -64,20 +105,31 @@ enum Ingest {
         let root = URL(fileURLWithPath: cardPath)
         var out: [CardFile] = []
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey]
-        for sub in ["DCIM", "PRIVATE/M4ROOT"] {
-            let dir = root.appendingPathComponent(sub)
-            guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
-            for case let u as URL in en {
-                if skipDirs.contains(u.lastPathComponent) { en.skipDescendants(); continue }
-                guard let rv = try? u.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
-                let ext = u.pathExtension.lowercased()
-                let kind: FileKind
-                if stillExt.contains(ext) { kind = .still } else if videoExt.contains(ext) { kind = .video } else { continue }
-                out.append(CardFile(path: u.path, size: Int64(rv.fileSize ?? 0), kind: kind,
-                                    created: rv.creationDate ?? Date(), modified: rv.contentModificationDate ?? Date()))
+        // Path strings from the enumerator can differ from `root` by a symlink (/var vs /private/var), so build them ourselves.
+        guard let en = fm.enumerator(atPath: cardPath) else { return [] }
+        while let rel = en.nextObject() as? String {
+            let name = (rel as NSString).lastPathComponent
+            if name.hasPrefix(".") || skipDirs.contains(name) {
+                // Only skip inside folders: calling this on a file would also skip the files after it.
+                if en.fileAttributes?[.type] as? FileAttributeType == .typeDirectory { en.skipDescendants() }
+                continue
+            }
+            if skipExt.contains((name as NSString).pathExtension.lowercased()) { continue }
+            let u = root.appendingPathComponent(rel)
+            guard let rv = try? u.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
+            out.append(CardFile(path: u.path, relPath: rel, size: Int64(rv.fileSize ?? 0),
+                                kind: kind(ofExtension: u.pathExtension), follows: nil, followsKind: nil,
+                                created: rv.creationDate ?? Date(), modified: rv.contentModificationDate ?? Date()))
+        }
+        // Tie each sidecar to its shot in the same folder.
+        let media = Dictionary(grouping: out.filter { $0.kind != .info }) { ($0.relPath as NSString).deletingLastPathComponent }
+        for i in out.indices where out[i].kind == .info {
+            let dir = (out[i].relPath as NSString).deletingLastPathComponent
+            if let m = media[dir]?.first(where: { belongs(info: out[i].url.lastPathComponent, to: $0.url.lastPathComponent) }) {
+                out[i].follows = m.relPath; out[i].followsKind = m.kind
             }
         }
-        return out.sorted { $0.path < $1.path }
+        return out.sorted { $0.relPath < $1.relPath }
     }
 
     // MARK: copy engine
@@ -124,47 +176,67 @@ enum Ingest {
         }
     }
 
+    /// Where a file goes: `root` is the Media sub-folder chosen for it, `dir` the folder it lands in.
+    static func destination(for f: CardFile, _ o: IngestOptions) -> (root: URL, dir: URL)? {
+        func chosen(_ k: FileKind) -> URL? {
+            switch k { case .still: return o.photoDest; case .video: return o.videoDest; case .audio: return o.audioDest; case .info: return nil }
+        }
+        if f.kind != .info { return chosen(f.kind).map { ($0, $0) } }
+        if let k = f.followsKind { return chosen(k).map { ($0, $0) } }        // travels with its shot
+        // Card-wide metadata keeps its folder structure under _card/.
+        let videoFirst = f.relPath.uppercased().hasPrefix("PRIVATE/")
+        guard let r = (videoFirst ? o.videoDest ?? o.photoDest : o.photoDest ?? o.videoDest) ?? o.audioDest else { return nil }
+        let sub = (f.relPath as NSString).deletingLastPathComponent
+        let card = r.appendingPathComponent("_card")
+        return (r, sub.isEmpty ? card : card.appendingPathComponent(sub))
+    }
+
     static func run(files: [CardFile], options: IngestOptions,
                     progress: (IngestProgress) -> Void, cancelled: () -> Bool) -> IngestResult {
         let fm = FileManager.default
         var res = IngestResult()
-        let routed = files.filter { ($0.kind == .still ? options.photoDest : options.videoDest) != nil }
+        // Shots first, so a sidecar can follow its shot (also into _conflicts).
+        let routed = files.filter { destination(for: $0, options) != nil }
+            .sorted { ($0.follows == nil ? 0 : 1, $0.relPath) < ($1.follows == nil ? 0 : 1, $1.relPath) }
         res.unrouted = files.count - routed.count
         var p = IngestProgress(filesDone: 0, filesTotal: routed.count, bytesDone: 0,
                                bytesTotal: routed.reduce(0) { $0 + $1.size }, current: "")
         var dests = Set<URL>()
+        var landed: [String: URL] = [:]     // shot relPath -> folder it ended up in
 
         for f in routed {
             if cancelled() { res.cancelled = true; break }
-            let destDir = (f.kind == .still ? options.photoDest : options.videoDest)!
+            var (root, dir) = destination(for: f, options)!
+            if let shot = f.follows, let d = landed[shot] { dir = d }
             let name = f.url.lastPathComponent
             p.current = name; progress(p)
             do {
-                try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-                var target = destDir.appendingPathComponent(name)
-                var isConflict = false
-                if fm.fileExists(atPath: target.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                var target = dir.appendingPathComponent(name)
+                var copyNumber = 0, alreadyThere = false
+                while fm.fileExists(atPath: target.path) {
                     var same = size(of: target) == f.size
-                    if same && options.verify { same = (try? sha256(of: target)) == (try? sha256(of: f.url)) }
-                    if same { res.skipped += 1; p.filesDone += 1; p.bytesDone += f.size; progress(p); continue }
+                    // Metadata is small and can change without changing size, so it is always compared by content.
+                    if same && (options.verify || f.kind == .info) { same = (try? sha256(of: target)) == (try? sha256(of: f.url)) }
+                    if same { alreadyThere = true; break }
                     // Different file with the same name: keep both, never overwrite.
-                    let cdir = destDir.appendingPathComponent("_conflicts")
-                    try fm.createDirectory(at: cdir, withIntermediateDirectories: true)
-                    target = cdir.appendingPathComponent(name)
-                    isConflict = true
-                    if fm.fileExists(atPath: target.path) {
-                        if size(of: target) == f.size { res.skipped += 1; p.filesDone += 1; p.bytesDone += f.size; progress(p); continue }
-                        res.failed.append("\(name): a different copy is already in _conflicts"); p.filesDone += 1; continue
-                    }
+                    copyNumber += 1
+                    if copyNumber > 99 { throw Mismatch() }
+                    let aside = dir.appendingPathComponent(copyNumber == 1 ? "_conflicts" : "_conflicts \(copyNumber)")
+                    try fm.createDirectory(at: aside, withIntermediateDirectories: true)
+                    target = aside.appendingPathComponent(name)
                 }
+                if f.kind != .info { landed[f.relPath] = target.deletingLastPathComponent() }
+                if alreadyThere { res.skipped += 1; p.filesDone += 1; p.bytesDone += f.size; progress(p); continue }
                 let before = p.bytesDone
                 try copyOne(f, to: target, verify: options.verify, cancelled: cancelled) { n in
                     p.bytesDone += n; progress(p)
                 }
                 p.bytesDone = before + f.size
                 res.copied += 1; res.bytes += f.size
-                if isConflict { res.conflicts += 1 }
-                dests.insert(destDir)
+                if f.kind == .info { res.infoCopied += 1 }
+                if copyNumber > 0 { res.conflicts += 1 }
+                dests.insert(root)
             } catch is Cancelled {
                 res.cancelled = true; break
             } catch is Mismatch {
@@ -189,7 +261,7 @@ enum Ingest {
             let log = saves.appendingPathComponent("Ingest Log.txt")
             let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
             let line = "\(f.string(from: date))  card \"\(cardName)\" -> \(dest.lastPathComponent)/: " +
-                "\(result.copied) copied, \(result.skipped) already there, \(result.conflicts) conflicts, " +
+                "\(result.copied) copied (\(result.infoCopied) metadata), \(result.skipped) already there, \(result.conflicts) conflicts, " +
                 "\(result.failed.count) failed, \(verified ? "checksum verified" : "size only")\n"
             if let h = try? FileHandle(forWritingTo: log) {
                 _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close()

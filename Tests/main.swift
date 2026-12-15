@@ -56,12 +56,18 @@ let old = Date(timeIntervalSince1970: 1_700_000_000)
 put("DCIM/100MSDCF/_A640001.ARW", 5_000_000, date: old)
 put("DCIM/100MSDCF/_A640002.JPG", 900_000, seed: 3, date: old)
 put("PRIVATE/M4ROOT/CLIP/C0001.MP4", 9_000_000, seed: 5, date: old)
-put("PRIVATE/M4ROOT/CLIP/C0001M01.XML", 500)        // sidecar: ignored
+put("PRIVATE/M4ROOT/CLIP/C0001M01.XML", 500, date: old)   // sidecar: travels with C0001.MP4
+put("PRIVATE/M4ROOT/MEDIAPRO.XML", 700)                   // card-wide index: kept under _card/
+put("PRIVATE/M4ROOT/THMBNL/C0001T01.JPG", 60)             // thumbnail: left behind
+put("DCIM/100MSDCF/_A640002.XMP", 80)                     // sidecar of the JPG
 put("PRIVATE/M4ROOT/SUB/C0001S03.MP4", 4_000)       // sony proxy: ignored
 put("DCIM/100MSDCF/.hidden.ARW", 10)                // hidden: ignored
 let files = Ingest.scan(cardPath: card.path)
-check(files.count == 3, "scan finds 3 real files (got \(files.count))")
+check(files.count == 6, "scan finds 3 shots + 3 metadata (got \(files.map(\.relPath)))")
 check(files.filter { $0.kind == .still }.count == 2 && files.filter { $0.kind == .video }.count == 1, "kinds split 2 stills 1 video")
+check(files.first { $0.relPath.hasSuffix("C0001M01.XML") }?.follows?.hasSuffix("C0001.MP4") == true, "Sony XML follows its clip")
+check(files.first { $0.relPath.hasSuffix("MEDIAPRO.XML") }?.follows == nil, "card index is card-wide")
+check(Ingest.belongs(info: "DJI_0001.SRT", to: "DJI_0001.MP4") && !Ingest.belongs(info: "C0001M01.XML", to: "C0002.MP4"), "sidecar matching")
 
 let proj = Planner.plan(config: cfg, type: type("event"), medium: "both", date: d, name: "Gig", client: "", job: "")!
 _ = try Planner.create(proj)
@@ -70,27 +76,30 @@ check(projects.contains { $0.name == "2027-03-09 Gig" && $0.photo != nil && $0.v
 let pbase = proj.targets[0].base, vbase = proj.targets[1].base
 let opts = IngestOptions(photoDest: pbase.appendingPathComponent("Media/ARW"), videoDest: vbase.appendingPathComponent("Media/Camera"), verify: true)
 let i1 = Ingest.run(files: files, options: opts, progress: { _ in }, cancelled: { false })
-check(i1.copied == 3 && i1.failed.isEmpty && i1.skipped == 0, "first ingest copied 3 (\(i1.copied)), failed \(i1.failed)")
+check(i1.copied == 6 && i1.infoCopied == 3 && i1.failed.isEmpty, "first ingest copied 6, 3 metadata (\(i1.copied)/\(i1.infoCopied)), failed \(i1.failed)")
 let arw = pbase.appendingPathComponent("Media/ARW/_A640001.ARW")
 let mod = (try! fm.attributesOfItem(atPath: arw.path))[.modificationDate] as! Date
 check(abs(mod.timeIntervalSince(old)) < 1, "capture date carried over")
 check(fm.fileExists(atPath: card.appendingPathComponent("DCIM/100MSDCF/_A640001.ARW").path), "card file untouched")
-check(!fm.fileExists(atPath: vbase.appendingPathComponent("Media/Camera/C0001M01.XML").path), "xml sidecar not copied")
+check(fm.fileExists(atPath: vbase.appendingPathComponent("Media/Camera/C0001M01.XML").path), "xml sidecar sits next to its clip")
+check(fm.fileExists(atPath: vbase.appendingPathComponent("Media/Camera/_card/PRIVATE/M4ROOT/MEDIAPRO.XML").path), "card index kept with its folders")
+check(fm.fileExists(atPath: pbase.appendingPathComponent("Media/ARW/_A640002.XMP").path), "photo sidecar next to photo")
 let i2 = Ingest.run(files: files, options: opts, progress: { _ in }, cancelled: { false })
-check(i2.copied == 0 && i2.skipped == 3, "re-run skips all 3 (copied \(i2.copied), skipped \(i2.skipped))")
+check(i2.copied == 0 && i2.skipped == 6, "re-run skips all 6 (copied \(i2.copied), skipped \(i2.skipped))")
 
 // same name, different content: must not overwrite
 let keep = Data("MY EDITED FILE".utf8)
 try! keep.write(to: pbase.appendingPathComponent("Media/ARW/_A640002.JPG"))
 let i3 = Ingest.run(files: files, options: opts, progress: { _ in }, cancelled: { false })
-check(i3.conflicts == 1 && i3.copied == 1, "conflict goes aside (conflicts \(i3.conflicts))")
+check(i3.conflicts == 1 && i3.copied == 2, "conflict goes aside, its sidecar with it (conflicts \(i3.conflicts), copied \(i3.copied))")
+check(fm.fileExists(atPath: pbase.appendingPathComponent("Media/ARW/_conflicts/_A640002.XMP").path), "sidecar followed its photo into _conflicts")
 check((try! Data(contentsOf: pbase.appendingPathComponent("Media/ARW/_A640002.JPG"))) == keep, "existing different file NOT overwritten")
 check(fm.fileExists(atPath: pbase.appendingPathComponent("Media/ARW/_conflicts/_A640002.JPG").path), "card copy kept in _conflicts")
 
 // stills only (no video dest)
 let optsPhotoOnly = IngestOptions(photoDest: opts.photoDest, videoDest: nil, verify: false)
 let i4 = Ingest.run(files: files, options: optsPhotoOnly, progress: { _ in }, cancelled: { false })
-check(i4.unrouted == 1, "video counted as not routed")
+check(i4.unrouted == 2, "video and its XML counted as not routed (\(i4.unrouted))")
 let leftovers = (fm.enumerator(atPath: tmp.path)!.allObjects as! [String]).filter { $0.hasSuffix(".slate-part") }
 check(leftovers.isEmpty, "no temp files left behind")
 
@@ -99,6 +108,29 @@ var n = 0
 let i5 = Ingest.run(files: files, options: IngestOptions(photoDest: tmp.appendingPathComponent("cancel/a"), videoDest: tmp.appendingPathComponent("cancel/b"), verify: true),
                     progress: { _ in }, cancelled: { n += 1; return n > 2 })
 check(i5.cancelled, "cancel stops the run")
+
+// three different cards with the same clip number: all kept, each XML stays with its own clip
+for (n, seed) in [(2, UInt8(11)), (3, UInt8(13))] {
+    let c = tmp.appendingPathComponent("card\(n)/PRIVATE/M4ROOT/CLIP"); try! fm.createDirectory(at: c, withIntermediateDirectories: true)
+    fm.createFile(atPath: c.appendingPathComponent("C0001.MP4").path, contents: Data(repeating: seed, count: 4_000 * n))
+    fm.createFile(atPath: c.appendingPathComponent("C0001M01.XML").path, contents: Data(repeating: seed, count: 500))
+    let r = Ingest.run(files: Ingest.scan(cardPath: tmp.appendingPathComponent("card\(n)").path), options: opts, progress: { _ in }, cancelled: { false })
+    check(r.failed.isEmpty && r.copied == 2, "card \(n) with a clashing name copied (failed \(r.failed))")
+}
+let cam = vbase.appendingPathComponent("Media/Camera")
+for (dir, seed) in [("_conflicts", UInt8(11)), ("_conflicts 2", UInt8(13))] {
+    let xml = try? Data(contentsOf: cam.appendingPathComponent("\(dir)/C0001M01.XML"))
+    check(xml == Data(repeating: seed, count: 500), "XML stays with its clip in \(dir)")
+}
+
+// audio recorder card (no DCIM)
+let rec = tmp.appendingPathComponent("zoom/STEREO/FOLDER01"); try! fm.createDirectory(at: rec, withIntermediateDirectories: true)
+fm.createFile(atPath: rec.appendingPathComponent("ZOOM0001.WAV").path, contents: Data(repeating: 1, count: 3_000))
+fm.createFile(atPath: rec.appendingPathComponent("ZOOM0001.hprj").path, contents: Data(repeating: 2, count: 100))
+let zoom = Ingest.scan(cardPath: tmp.appendingPathComponent("zoom").path)
+let ar = Ingest.run(files: zoom, options: IngestOptions(photoDest: nil, videoDest: nil, audioDest: vbase.appendingPathComponent("Media/Audio"), verify: true), progress: { _ in }, cancelled: { false })
+check(Ingest.hasAudio(tmp.appendingPathComponent("zoom")) && ar.copied == 2 && ar.unrouted == 0, "recorder audio + project file copied")
+check(!ResolveApp.manifest(for: vbase).contains("/_card/"), "Resolve skips the _card folder")
 
 Ingest.appendLog(result: i1, cardName: "NO NAME", verified: true)
 check(fm.fileExists(atPath: pbase.appendingPathComponent("Saves/Ingest Log.txt").path), "ingest log written in Saves")
