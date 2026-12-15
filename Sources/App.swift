@@ -54,6 +54,7 @@ final class Store: ObservableObject {
     @Published var cards: [Card] = []
     @Published var cardPath = ""
     @Published var cardFiles: [CardFile] = []
+    @Published var skippedDays: Set<String> = []
     @Published var scanning = false
     @Published var year = Naming.year(Date())
     @Published var projectID = ""
@@ -127,20 +128,21 @@ final class Store: ObservableObject {
     var card: Card? { cards.first { $0.path == cardPath } }
     var projects: [Project] { Planner.projects(config: config, year: year) }
     var project: Project? { projects.first { $0.id == projectID } ?? projects.first }
-    var stills: [CardFile] { cardFiles.filter { $0.kind == .still } }
-    var videos: [CardFile] { cardFiles.filter { $0.kind == .video } }
-    var audios: [CardFile] { cardFiles.filter { $0.kind == .audio } }
+    var pickedFiles: [CardFile] { Ingest.filter(cardFiles, skipping: skippedDays) }
+    var stills: [CardFile] { pickedFiles.filter { $0.kind == .still } }
+    var videos: [CardFile] { pickedFiles.filter { $0.kind == .video } }
+    var audios: [CardFile] { pickedFiles.filter { $0.kind == .audio } }
     var cardSummary: String {
-        let gb = Double(cardFiles.reduce(0) { $0 + $1.size }) / 1_000_000_000
+        let gb = Double(pickedFiles.reduce(0) { $0 + $1.size }) / 1_000_000_000
         var parts = ["\(stills.count) photos", "\(videos.count) videos"]
         if !audios.isEmpty { parts.append("\(audios.count) audio") }
-        parts.append("\(cardFiles.filter { $0.kind == .info }.count) metadata files")
+        parts.append("\(pickedFiles.filter { $0.kind == .info }.count) metadata files")
         return parts.joined(separator: ", ") + String(format: ", %.1f GB", gb)
     }
 
     func refreshCards() {
         cards = Ingest.detectCards()
-        if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = [] }
+        if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = []; skippedDays = [] }
         if !cardPath.isEmpty && cardFiles.isEmpty { scanCard() }
     }
 
@@ -160,8 +162,9 @@ final class Store: ObservableObject {
         let videoDest = (!videos.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/\(videoSub)") }
         let audioDest = (!audios.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/Audio") }
         let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, audioDest: audioDest, verify: verify)
-        let files = cardFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
+        let files = pickedFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
         let eject = ejectAfter, verified = verify
+        let leftOnCard = cardFiles.count - files.count
         let catalogProject = (hasCaptureOne && openAfterIngest && photoDest != nil) ? p.photo : nil
         let importEverything = importAll
         let resolveProject = (hasResolve && resolveAfterIngest && (videoDest != nil || audioDest != nil)) ? p.video : nil
@@ -183,6 +186,7 @@ final class Store: ObservableObject {
                 m += " \(r.skipped) were already there, \(r.conflicts) kept aside as conflicts, \(r.failed.count) failed."
                 if r.unrouted > 0 { m += " \(r.unrouted) files were not copied (this project has no folder for them)." }
                 if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
+                if leftOnCard > 0 { m += " \(leftOnCard) files from unticked days are still only on the card: don't format it yet." }
                 m += "\nThe card was not changed."
                 self.ingestMessage = m
                 if let catalogProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
@@ -191,7 +195,7 @@ final class Store: ObservableObject {
                 if let resolveProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
                     self.resolve(resolveProject, .importMedia)
                 }
-                if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 {
+                if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 && leftOnCard == 0 {
                     try? NSWorkspace.shared.unmountAndEjectDevice(at: cardURL)
                 }
             }
@@ -524,10 +528,11 @@ struct IngestView: View {
                     Picker("Card", selection: $store.cardPath) {
                         ForEach(store.cards) { Text($0.name).tag($0.path) }
                     }
-                    .onChange(of: store.cardPath) { store.cardFiles = []; store.scanCard() }
+                    .onChange(of: store.cardPath) { store.cardFiles = []; store.skippedDays = []; store.scanCard() }
                     Button("Rescan") { store.scanCard() }.secondaryAction()
                 }
                 Text(store.scanning ? "Reading the card…" : store.cardSummary).font(.callout)
+                dayPicker
 
                 Divider()
                 HStack {
@@ -560,7 +565,7 @@ struct IngestView: View {
                         Button("Start ingest") { store.startIngest() }
                             .primaryAction()
                             .keyboardShortcut(.defaultAction)
-                            .disabled(store.running || store.scanning || store.cardFiles.isEmpty)
+                            .disabled(store.running || store.scanning || store.pickedFiles.isEmpty)
                         if store.running { Button("Stop") { store.cancelIngest() }.secondaryAction() }
                     }
                 }
@@ -580,6 +585,26 @@ struct IngestView: View {
             }
         }
         .onAppear { store.refreshCards() }
+    }
+
+    /// Only shown when the card holds more than one day.
+    @ViewBuilder private var dayPicker: some View {
+        let days = Ingest.days(store.cardFiles)
+        if days.count > 1 {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("This card has \(days.count) days on it. Untick the ones that belong to another project.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(days) { d in
+                    Toggle("\(d.id)  ·  \(d.shots) files  ·  " + String(format: "%.1f GB", Double(d.bytes) / 1_000_000_000),
+                           isOn: Binding(get: { !store.skippedDays.contains(d.id) },
+                                         set: { if $0 { store.skippedDays.remove(d.id) } else { store.skippedDays.insert(d.id) } }))
+                }
+                HStack {
+                    Button("All") { store.skippedDays = [] }.secondaryAction()
+                    Button("Newest day only") { store.skippedDays = Set(days.dropFirst().map(\.id)) }.secondaryAction()
+                }
+            }
+        }
     }
 
     @ViewBuilder private func destinationPickers(_ p: Project) -> some View {

@@ -161,5 +161,21 @@ let d1 = ResolveApp.drpURL(for: vp); check(d1.lastPathComponent == "2027-03-09 G
 fm.createFile(atPath: d1.path, contents: Data())
 check(ResolveApp.drpURL(for: vp).lastPathComponent != d1.lastPathComponent, "never overwrites an earlier .drp")
 
+// ---- picking days ----
+let multi = tmp.appendingPathComponent("multi/PRIVATE/M4ROOT"); try! fm.createDirectory(at: multi.appendingPathComponent("CLIP"), withIntermediateDirectories: true)
+let day1 = Date(timeIntervalSince1970: 1_700_000_000), day2 = Date(timeIntervalSince1970: 1_700_000_000 + 3 * 86_400)
+for (name, date) in [("CLIP/C0001.MP4", day1), ("CLIP/C0001M01.XML", day2), ("CLIP/C0002.MP4", day2), ("CLIP/C0002M01.XML", day2), ("MEDIAPRO.XML", day2)] {
+    let u = multi.appendingPathComponent(name); fm.createFile(atPath: u.path, contents: Data(name.utf8))
+    try! fm.setAttributes([.modificationDate: date], ofItemAtPath: u.path)
+}
+let mf = Ingest.scan(cardPath: tmp.appendingPathComponent("multi").path)
+let ds = Ingest.days(mf)
+check(ds.count == 2 && ds[0].id == Ingest.day(day2) && ds[0].shots == 1, "two days, newest first")
+let only2 = Ingest.filter(mf, skipping: [Ingest.day(day1)]).map { ($0.relPath as NSString).lastPathComponent }
+check(Set(only2) == ["C0002.MP4", "C0002M01.XML", "MEDIAPRO.XML"], "newest day only, with its sidecar and the card index \(only2)")
+let only1 = Ingest.filter(mf, skipping: [Ingest.day(day2)]).map { ($0.relPath as NSString).lastPathComponent }
+check(only1.contains("C0001M01.XML") && !only1.contains("C0002.MP4"), "a sidecar follows its clip even if dated later")
+check(Ingest.filter(mf, skipping: [Ingest.day(day1), Ingest.day(day2)]).isEmpty, "no days, nothing to copy")
+
 try? FileManager.default.removeItem(at: tmp)   // test scratch dir only
 print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED"); exit(failed == 0 ? 0 : 1)

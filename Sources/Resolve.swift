@@ -49,6 +49,7 @@ enum ResolveApp {
         let fm = FileManager.default
         let work = fm.temporaryDirectory.appendingPathComponent("slate-resolve-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }   // our own temp folder: the script and file list
         let lua = work.appendingPathComponent("slate.lua"), list = work.appendingPathComponent("media.tsv")
         try script.write(to: lua, atomically: true, encoding: .utf8)
         try (action == .importMedia ? manifest(for: project) : "").write(to: list, atomically: true, encoding: .utf8)

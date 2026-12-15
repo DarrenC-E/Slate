@@ -19,8 +19,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleIconFile</key><string>Slate</string>
 <key>NSAppleEventsUsageDescription</key><string>Slate asks Capture One to create and open your shoot's catalog.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Slate reads your camera card to copy the photos and videos into your project.</string>
-<key>CFBundleShortVersionString</key><string>0.5</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.6</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>

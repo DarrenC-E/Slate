@@ -19,6 +19,7 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 
 **Ingest card**
 - Finds mounted cards (cameras, drones and audio recorders), counts photos, videos, audio and metadata, and copies them into the project and Media sub-folder you pick. Audio goes to `Media/Audio`.
+- A card with several days on it can be split: tick the days that belong to this project.
 - **Keeps the metadata.** Everything on the card is copied. Sidecars (Sony `.XML`, `.XMP`, DJI `.SRT` and so on) stay next to their clip or photo; other camera files keep their folder structure under `_card/`. Only low-res previews and thumbnails are left behind.
 - SHA-256 check of every copied file (optional), original capture dates kept, progress and Stop.
 - Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there.

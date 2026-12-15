@@ -132,6 +132,37 @@ enum Ingest {
         return out.sorted { $0.relPath < $1.relPath }
     }
 
+    // MARK: picking days (a card often holds more than one shoot)
+
+    static func day(_ d: Date) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d)
+    }
+
+    struct Day: Identifiable, Hashable { var id: String; var shots: Int; var bytes: Int64 }
+
+    /// Days that have photos, video or audio on them, newest first.
+    static func days(_ files: [CardFile]) -> [Day] {
+        var out: [String: Day] = [:]
+        for f in files where f.kind != .info {
+            var d = out[day(f.modified)] ?? Day(id: day(f.modified), shots: 0, bytes: 0)
+            d.shots += 1; d.bytes += f.size; out[d.id] = d
+        }
+        return out.values.sorted { $0.id > $1.id }
+    }
+
+    /// Drops the unticked days. A sidecar stays with its shot; card-wide metadata comes along whenever anything does.
+    static func filter(_ files: [CardFile], skipping: Set<String>) -> [CardFile] {
+        if skipping.isEmpty { return files }
+        let shots = files.filter { $0.kind != .info && !skipping.contains(day($0.modified)) }
+        if shots.isEmpty { return [] }
+        let kept = Set(shots.map(\.relPath))
+        return files.filter { f in
+            if f.kind != .info { return kept.contains(f.relPath) }
+            if let shot = f.follows { return kept.contains(shot) }
+            return true
+        }
+    }
+
     // MARK: copy engine
 
     struct Cancelled: Error {}
