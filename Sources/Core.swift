@@ -206,7 +206,8 @@ extension Planner {
                 byName[n] = p
             }
         }
-        return byName.values.sorted { $0.name > $1.name }   // dated names first, newest on top
+        func dated(_ p: Project) -> Bool { p.name.hasPrefix(year + "-") }
+        return byName.values.sorted { dated($0) != dated($1) ? dated($0) : $0.name > $1.name }   // dated names first, newest on top
     }
 
     /// Folders inside <project>/Media: the ones that exist, plus the layout defaults, so a new card type can pick one.

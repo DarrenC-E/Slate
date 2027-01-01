@@ -6,7 +6,7 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 
 ![icon](Resources/Slate.iconset/icon_256x256.png)
 
-**Status:** early, built for one person's workflow. Card ingest is tested with a simulated card in `./test.sh`; keep your card until you have checked your files.
+**Status:** early, built for one person's workflow. Used with real Sony and drone cards, and `./test.sh` covers the copy rules with simulated ones. Still, keep your card until you have checked your files.
 
 ## What it does
 
@@ -22,7 +22,9 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - A card with several days on it can be split: tick the days that belong to this project.
 - **Keeps the metadata.** Everything on the card is copied. Sidecars (Sony `.XML`, `.XMP`, DJI `.SRT` and so on) stay next to their clip or photo; other camera files keep their folder structure under `_card/`. Only low-res previews and thumbnails are left behind.
 - SHA-256 check of every copied file (optional), original capture dates kept, progress and Stop.
-- Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there.
+- Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there, so an interrupted import is finished by starting it again.
+- A file or folder on the card that can't be read is reported as failed, never left out quietly.
+- Keeps the Mac awake while it copies, and asks before quitting halfway.
 - The card is never changed. Optional eject when everything verified.
 - Writes a one-line note to `Saves/Ingest Log.txt` so you can see what came from which card.
 

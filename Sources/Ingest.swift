@@ -116,7 +116,16 @@ enum Ingest {
             }
             if skipExt.contains((name as NSString).pathExtension.lowercased()) { continue }
             let u = root.appendingPathComponent(rel)
-            guard let rv = try? u.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true else { continue }
+            // A damaged card can have a file or folder that won't open. Keep it in the list so the copy reports it as failed.
+            func addUnreadable(_ k: FileKind) {
+                out.append(CardFile(path: u.path, relPath: rel, size: 0, kind: k, follows: nil, followsKind: nil, created: Date(), modified: Date()))
+            }
+            if en.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                if (try? fm.contentsOfDirectory(atPath: u.path)) == nil { addUnreadable(.info) }
+                continue
+            }
+            guard let rv = try? u.resourceValues(forKeys: Set(keys)) else { addUnreadable(kind(ofExtension: u.pathExtension)); continue }
+            guard rv.isRegularFile == true else { continue }
             out.append(CardFile(path: u.path, relPath: rel, size: Int64(rv.fileSize ?? 0),
                                 kind: kind(ofExtension: u.pathExtension), follows: nil, followsKind: nil,
                                 created: rv.creationDate ?? Date(), modified: rv.contentModificationDate ?? Date()))
@@ -134,9 +143,10 @@ enum Ingest {
 
     // MARK: picking days (a card often holds more than one shoot)
 
-    static func day(_ d: Date) -> String {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d)
-    }
+    private static let dayFormat: DateFormatter = {      // shared: this runs for every file each time the window redraws
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = .autoupdatingCurrent; f.dateFormat = "yyyy-MM-dd"; return f
+    }()
+    static func day(_ d: Date) -> String { dayFormat.string(from: d) }
 
     struct Day: Identifiable, Hashable { var id: String; var shots: Int; var bytes: Int64 }
 
@@ -144,7 +154,8 @@ enum Ingest {
     static func days(_ files: [CardFile]) -> [Day] {
         var out: [String: Day] = [:]
         for f in files where f.kind != .info {
-            var d = out[day(f.modified)] ?? Day(id: day(f.modified), shots: 0, bytes: 0)
+            let id = day(f.modified)
+            var d = out[id] ?? Day(id: id, shots: 0, bytes: 0)
             d.shots += 1; d.bytes += f.size; out[d.id] = d
         }
         return out.values.sorted { $0.id > $1.id }
@@ -168,15 +179,35 @@ enum Ingest {
     struct Cancelled: Error {}
     struct Mismatch: Error {}
 
-    static func sha256(of url: URL) throws -> [UInt8] {
+    /// Reads the next 4 MB and hands it to `use`; false at the end of the file.
+    /// The autoreleasepool matters: without it every chunk stays in memory until the whole card is done,
+    /// and on a big card macOS runs out of swap and kills the app mid-copy.
+    private static func nextChunk(_ h: FileHandle, _ use: (Data) throws -> Void) throws -> Bool {
+        try autoreleasepool {
+            guard let d = try h.read(upToCount: 4 << 20), !d.isEmpty else { return false }
+            try use(d)
+            return true
+        }
+    }
+
+    static func sha256(of url: URL, cancelled: () -> Bool = { false }) throws -> [UInt8] {
         let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
         var hasher = SHA256()
-        while let d = try h.read(upToCount: 4 << 20), !d.isEmpty { hasher.update(data: d) }
+        while try nextChunk(h, { d in
+            if cancelled() { throw Cancelled() }
+            hasher.update(data: d)
+        }) {}
         return Array(hasher.finalize())
     }
 
     private static func size(of url: URL) -> Int64 {
         ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? -1
+    }
+
+    /// Copies carry the card's date, so a different date means it may be a different shot (cards store dates in 2-second steps).
+    private static func sameDate(_ url: URL, _ d: Date) -> Bool {
+        guard let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return false }
+        return abs(m.timeIntervalSince(d)) <= 2
     }
 
     /// Copies one file to `dst` via a temp name, verifying if asked. Dates are carried over from the card.
@@ -185,21 +216,21 @@ enum Ingest {
         let fm = FileManager.default
         let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).slate-part")
         try? fm.removeItem(at: tmp)   // our own leftover from an earlier interrupted run
-        fm.createFile(atPath: tmp.path, contents: nil)
         let inH = try FileHandle(forReadingFrom: f.url)
+        fm.createFile(atPath: tmp.path, contents: nil)
         let outH = try FileHandle(forWritingTo: tmp)
         var hasher = SHA256()
         func abort() { try? inH.close(); try? outH.close(); try? fm.removeItem(at: tmp) }
         do {
-            while let d = try inH.read(upToCount: 4 << 20), !d.isEmpty {
+            while try nextChunk(inH, { d in
                 if cancelled() { throw Cancelled() }
                 if verify { hasher.update(data: d) }
                 try outH.write(contentsOf: d)
                 chunk(Int64(d.count))
-            }
+            }) {}
             try outH.synchronize()
             try outH.close(); try inH.close()
-            if verify, try sha256(of: tmp) != Array(hasher.finalize()) { throw Mismatch() }
+            if verify, try sha256(of: tmp, cancelled: cancelled) != Array(hasher.finalize()) { throw Mismatch() }
             try fm.setAttributes([.creationDate: f.created, .modificationDate: f.modified], ofItemAtPath: tmp.path)
             try fm.moveItem(at: tmp, to: dst)
         } catch {
@@ -243,12 +274,16 @@ enum Ingest {
             p.current = name; progress(p)
             do {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                dests.insert(root)
                 var target = dir.appendingPathComponent(name)
                 var copyNumber = 0, alreadyThere = false
                 while fm.fileExists(atPath: target.path) {
                     var same = size(of: target) == f.size
                     // Metadata is small and can change without changing size, so it is always compared by content.
-                    if same && (options.verify || f.kind == .info) { same = (try? sha256(of: target)) == (try? sha256(of: f.url)) }
+                    // So is a shot with another date: many cameras make every RAW exactly the same size.
+                    if same && (options.verify || f.kind == .info || !sameDate(target, f.modified)) {
+                        same = try sha256(of: target, cancelled: cancelled) == sha256(of: f.url, cancelled: cancelled)
+                    }
                     if same { alreadyThere = true; break }
                     // Different file with the same name: keep both, never overwrite.
                     copyNumber += 1
@@ -267,7 +302,6 @@ enum Ingest {
                 res.copied += 1; res.bytes += f.size
                 if f.kind == .info { res.infoCopied += 1 }
                 if copyNumber > 0 { res.conflicts += 1 }
-                dests.insert(root)
             } catch is Cancelled {
                 res.cancelled = true; break
             } catch is Mismatch {
@@ -293,7 +327,8 @@ enum Ingest {
             let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
             let line = "\(f.string(from: date))  card \"\(cardName)\" -> \(dest.lastPathComponent)/: " +
                 "\(result.copied) copied (\(result.infoCopied) metadata), \(result.skipped) already there, \(result.conflicts) conflicts, " +
-                "\(result.failed.count) failed, \(verified ? "checksum verified" : "size only")\n"
+                "\(result.failed.count) failed, \(verified ? "checksum verified" : "size only")" +
+                "\(result.unrouted > 0 ? ", \(result.unrouted) not copied (no folder for them)" : "")\(result.cancelled ? ", STOPPED before the end" : "")\n"
             if let h = try? FileHandle(forWritingTo: log) {
                 _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8)); try? h.close()
             } else {

@@ -4,6 +4,7 @@ import AppKit
 
 @main
 struct SlateApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = Store()
     var body: some Scene {
         Window("Slate", id: "main") {
@@ -26,6 +27,24 @@ extension View {
     /// Everything else: regular glass.
     @ViewBuilder func secondaryAction() -> some View {
         if #available(macOS 26.0, *) { self.buttonStyle(.glass) } else { self.buttonStyle(.bordered) }
+    }
+}
+
+// MARK: - Quitting
+
+/// Quitting during a copy asks first, then stops cleanly (no half file left, and the log says it stopped).
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var store: Store?
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let store = Self.store, store.running else { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "Slate is still copying the card"
+        a.informativeText = "If you quit now, the rest stays only on the card. Start ingest again later to finish it."
+        a.addButton(withTitle: "Keep copying"); a.addButton(withTitle: "Quit anyway")
+        guard a.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        guard store.running else { return .terminateNow }   // it finished while the question was open
+        store.quitWhenStopped = true; store.cancelIngest()
+        return .terminateLater
     }
 }
 
@@ -67,6 +86,9 @@ final class Store: ObservableObject {
     @Published var ingestMessage = ""
     @Published var lastDest: [URL] = []
     private let cancelFlag = CancelFlag()
+    var quitWhenStopped = false
+    private var scanID = 0                   // only the newest scan may fill the list
+    private var today = Date()
 
     // Capture One
     let hasCaptureOne = CaptureOne.isInstalled
@@ -121,7 +143,17 @@ final class Store: ObservableObject {
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.refreshCards() }
         }
+        NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in self?.rollDate() }
+        AppDelegate.store = self
         refreshCards()
+    }
+
+    /// Slate can stay open in the menu bar for weeks: keep "today" today, unless another date was picked.
+    func rollDate(now: Date = Date()) {
+        guard !Calendar.current.isDate(now, inSameDayAs: today) else { return }
+        if Calendar.current.isDate(date, inSameDayAs: today) { date = now }
+        if projectID.isEmpty && year == Naming.year(today) { year = Naming.year(now) }
+        today = now
     }
 
     // MARK: ingest
@@ -143,23 +175,29 @@ final class Store: ObservableObject {
     func refreshCards() {
         cards = Ingest.detectCards()
         if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = []; skippedDays = [] }
-        if !cardPath.isEmpty && cardFiles.isEmpty { scanCard() }
+        if cardPath.isEmpty || cardFiles.isEmpty { scanCard() }
     }
 
     func scanCard() {
         let path = cardPath
-        guard !path.isEmpty else { cardFiles = []; return }
+        scanID += 1; let id = scanID
+        guard !path.isEmpty else { cardFiles = []; scanning = false; return }
         scanning = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let files = Ingest.scan(cardPath: path)
-            DispatchQueue.main.async { guard let self, self.cardPath == path else { return }; self.cardFiles = files; self.scanning = false }
+            DispatchQueue.main.async { guard let self, self.scanID == id else { return }; self.cardFiles = files; self.scanning = false }
         }
     }
 
+    /// The chosen Media sub-folder, or the project's first one if the choice came from another project.
+    func photoFolder(_ p: Project) -> String { Self.pick(photoSub, Planner.mediaSubfolders(base: p.photo, medium: "photo")) }
+    func videoFolder(_ p: Project) -> String { Self.pick(videoSub, Planner.mediaSubfolders(base: p.video, medium: "video")) }
+    private static func pick(_ wanted: String, _ all: [String]) -> String { all.contains(wanted) ? wanted : all.first ?? wanted }
+
     func startIngest() {
         guard let card, let p = project, !running else { return }
-        let photoDest = (!stills.isEmpty ? p.photo : nil).map { $0.appendingPathComponent("Media/\(photoSub)") }
-        let videoDest = (!videos.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/\(videoSub)") }
+        let photoDest = (!stills.isEmpty ? p.photo : nil).map { $0.appendingPathComponent("Media/\(photoFolder(p))") }
+        let videoDest = (!videos.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/\(videoFolder(p))") }
         let audioDest = (!audios.isEmpty ? p.video : nil).map { $0.appendingPathComponent("Media/Audio") }
         let opts = IngestOptions(photoDest: photoDest, videoDest: videoDest, audioDest: audioDest, verify: verify)
         let files = pickedFiles, name = card.name, cardURL = URL(fileURLWithPath: card.path)
@@ -170,15 +208,19 @@ final class Store: ObservableObject {
         let resolveProject = (hasResolve && resolveAfterIngest && (videoDest != nil || audioDest != nil)) ? p.video : nil
         catalogMessage = ""; resolveMessage = ""
         running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
+        // Keeps the Mac from falling asleep halfway through a long copy.
+        let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Copying a camera card")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             var last = Date.distantPast
             let r = Ingest.run(files: files, options: opts, progress: { pr in
                 if Date().timeIntervalSince(last) > 0.1 { last = Date(); DispatchQueue.main.async { self.progress = pr } }
             }, cancelled: { self.cancelFlag.value })
-            if r.copied > 0 || r.skipped > 0 { Ingest.appendLog(result: r, cardName: name, verified: verified) }
+            Ingest.appendLog(result: r, cardName: name, verified: verified)
             DispatchQueue.main.async {
+                ProcessInfo.processInfo.endActivity(awake)
                 self.running = false; self.lastDest = r.destinations
+                if self.quitWhenStopped { NSApp.reply(toApplicationShouldTerminate: true); return }
                 let gb = String(format: "%.1f GB", Double(r.bytes) / 1_000_000_000)
                 var m = r.cancelled ? "Stopped. " : ""
                 m += "Copied \(r.copied) files (\(gb))\(verified ? ", checksum verified" : "")."
@@ -186,7 +228,7 @@ final class Store: ObservableObject {
                 m += " \(r.skipped) were already there, \(r.conflicts) kept aside as conflicts, \(r.failed.count) failed."
                 if r.unrouted > 0 { m += " \(r.unrouted) files were not copied (this project has no folder for them)." }
                 if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
-                if leftOnCard > 0 { m += " \(leftOnCard) files from unticked days are still only on the card: don't format it yet." }
+                if leftOnCard > 0 { m += " \(leftOnCard) files from unticked days were not copied here: don't format the card until those are safe too." }
                 m += "\nThe card was not changed."
                 self.ingestMessage = m
                 if let catalogProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
@@ -196,7 +238,8 @@ final class Store: ObservableObject {
                     self.resolve(resolveProject, .importMedia)
                 }
                 if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 && leftOnCard == 0 {
-                    try? NSWorkspace.shared.unmountAndEjectDevice(at: cardURL)
+                    do { try NSWorkspace.shared.unmountAndEjectDevice(at: cardURL) }
+                    catch { self.ingestMessage += " It could not be ejected, so eject it in Finder." }
                 }
             }
         }
@@ -218,6 +261,7 @@ final class Store: ObservableObject {
                                      : "Created \(r.created) folder\(r.created == 1 ? "" : "s") in \(plan.folderName). Job Name copied for Capture One."
             lastPrefix = String(plan.exportPrefix.dropLast())
             copy(lastPrefix)
+            selectForIngest(plan)
             for b in r.bases {
                 config.recent.insert(Recent(id: UUID(), path: b.path, date: Date(), typeName: t.name), at: 0)
             }
@@ -235,6 +279,12 @@ final class Store: ObservableObject {
         } catch {
             message = "Could not create: \(error.localizedDescription)"
         }
+    }
+
+    /// The project just made is the one the card most likely belongs to.
+    func selectForIngest(_ plan: Plan) {
+        guard !running, let t = plan.targets.first else { return }
+        year = t.base.deletingLastPathComponent().lastPathComponent; projectID = year + "/" + plan.folderName
     }
 
     func copy(_ s: String) {
@@ -309,6 +359,7 @@ struct NewProjectForm: View {
                 if !store.resolveMessage.isEmpty { Text(store.resolveMessage).font(.caption).foregroundStyle(.secondary) }
             }
         }
+        .onAppear { store.rollDate() }
     }
 }
 
@@ -495,7 +546,10 @@ struct SettingsView: View {
             Text("Projects go in <folder>/<year>/YYYY-MM-DD Name/. Year folders are created when needed.")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
-            Button("Reset layouts to defaults") { let c = Defaults.make(); store.config.types = c.types }
+            Button("Reset layouts to defaults") {
+                store.config.types = Defaults.make().types
+                if store.type == nil { store.typeID = store.config.types.first?.id ?? "" }
+            }
             Text("Config file: ~/Library/Application Support/Slate/config.json").font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: 560)
     }
@@ -544,7 +598,8 @@ struct IngestView: View {
                     Text("No projects in \(store.year) yet. Make one on the New project page first.").foregroundStyle(.secondary)
                     Button("New project…") { store.page = .new }
                 } else {
-                    Picker("Project", selection: $store.projectID) {
+                    // Shows the project that will really be used, also before one is picked.
+                    Picker("Project", selection: Binding(get: { store.project?.id ?? "" }, set: { store.projectID = $0 })) {
                         ForEach(store.projects) { p in
                             Text(p.name + (p.photo != nil ? "  📷" : "") + (p.video != nil ? "  🎬" : "")).tag(p.id)
                         }
@@ -569,6 +624,9 @@ struct IngestView: View {
                         if store.running { Button("Stop") { store.cancelIngest() }.secondaryAction() }
                     }
                 }
+            }
+            // Outside the card check: the result has to stay on screen after the card is ejected or pulled out.
+            Group {
                 if store.running {
                     ProgressView(value: Double(store.progress.bytesDone), total: Double(max(store.progress.bytesTotal, 1)))
                     Text("\(store.progress.filesDone) of \(store.progress.filesTotal) · \(store.progress.current)")
@@ -619,7 +677,7 @@ struct IngestView: View {
         }
         if !store.stills.isEmpty {
             if p.photo != nil {
-                Picker("Photos go to Media /", selection: $store.photoSub) {
+                Picker("Photos go to Media /", selection: Binding(get: { store.photoFolder(p) }, set: { store.photoSub = $0 })) {
                     ForEach(Planner.mediaSubfolders(base: p.photo, medium: "photo"), id: \.self) { Text($0).tag($0) }
                 }
             } else {
@@ -628,7 +686,7 @@ struct IngestView: View {
         }
         if !store.videos.isEmpty {
             if p.video != nil {
-                Picker("Videos go to Media /", selection: $store.videoSub) {
+                Picker("Videos go to Media /", selection: Binding(get: { store.videoFolder(p) }, set: { store.videoSub = $0 })) {
                     ForEach(Planner.mediaSubfolders(base: p.video, medium: "video"), id: \.self) { Text($0).tag($0) }
                 }
             } else {

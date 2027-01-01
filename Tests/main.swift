@@ -73,6 +73,8 @@ let proj = Planner.plan(config: cfg, type: type("event"), medium: "both", date: 
 _ = try Planner.create(proj)
 let projects = Planner.projects(config: cfg, year: "2027")
 check(projects.contains { $0.name == "2027-03-09 Gig" && $0.photo != nil && $0.video != nil }, "project list sees photo+video siblings")
+try! fm.createDirectory(at: tmp.appendingPathComponent("Pictures/Photography/2027/Website pics"), withIntermediateDirectories: true)
+check(Planner.projects(config: cfg, year: "2027").first?.name.hasPrefix("2027-") == true, "a folder without a date is never the default project")
 let pbase = proj.targets[0].base, vbase = proj.targets[1].base
 let opts = IngestOptions(photoDest: pbase.appendingPathComponent("Media/ARW"), videoDest: vbase.appendingPathComponent("Media/Camera"), verify: true)
 let i1 = Ingest.run(files: files, options: opts, progress: { _ in }, cancelled: { false })
@@ -123,6 +125,74 @@ for (dir, seed) in [("_conflicts", UInt8(11)), ("_conflicts 2", UInt8(13))] {
     check(xml == Data(repeating: seed, count: 500), "XML stays with its clip in \(dir)")
 }
 
+// big clips must not pile up in memory (2027-01-01: a 20 GB card grew Slate to 38 GB and macOS killed it mid-copy)
+func footprintMB() -> Int {
+    var info = task_vm_info_data_t(); var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) } }
+    return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
+}
+let bigClip = tmp.appendingPathComponent("bigcard/PRIVATE/M4ROOT/CLIP/C0001.MP4")
+try! fm.createDirectory(at: bigClip.deletingLastPathComponent(), withIntermediateDirectories: true)
+fm.createFile(atPath: bigClip.path, contents: nil)
+let bigH = try! FileHandle(forWritingTo: bigClip); try! bigH.truncate(atOffset: 400 << 20); try! bigH.close()
+let bigOpts = IngestOptions(photoDest: nil, videoDest: tmp.appendingPathComponent("bigdest"), verify: true)
+let bigFiles = Ingest.scan(cardPath: tmp.appendingPathComponent("bigcard").path)
+for label in ["copy + verify", "re-run check"] {        // the re-run hashes both files instead of copying
+    let before = footprintMB(); var after = 0, ok = false
+    let sem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {   // same kind of worker thread the app uses
+        let r = Ingest.run(files: bigFiles, options: bigOpts, progress: { _ in }, cancelled: { false })
+        ok = r.failed.isEmpty && r.copied + r.skipped == 1; after = footprintMB(); sem.signal()
+    }
+    sem.wait()
+    check(ok && before > 0 && after - before < 100, "400 MB clip, \(label): memory grew \(after - before) MB")
+}
+
+// Stop has to work while a big file is being checked, not only while it is copied
+var asked = 0
+let stopRun = Ingest.run(files: bigFiles, options: bigOpts, progress: { _ in }, cancelled: { asked += 1; return asked > 1 })
+check(stopRun.cancelled && stopRun.skipped == 0, "Stop works during a checksum (asked \(asked)x)")
+
+// checksum off: same name + same size but another day is a different photo (uncompressed RAWs are all one size)
+func lone(_ dir: String, _ byte: UInt8, _ date: Date) -> [CardFile] {
+    let u = tmp.appendingPathComponent("\(dir)/DCIM/100MSDCF/_A640001.ARW")
+    try! fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+    fm.createFile(atPath: u.path, contents: Data(repeating: byte, count: 5_000))
+    try! fm.setAttributes([.modificationDate: date, .creationDate: date], ofItemAtPath: u.path)
+    return Ingest.scan(cardPath: tmp.appendingPathComponent(dir).path)
+}
+let quick = IngestOptions(photoDest: tmp.appendingPathComponent("quick"), videoDest: nil, verify: false)
+_ = Ingest.run(files: lone("sameA", 1, old), options: quick, progress: { _ in }, cancelled: { false })
+let sameB = Ingest.run(files: lone("sameB", 2, old.addingTimeInterval(86_400)), options: quick, progress: { _ in }, cancelled: { false })
+check(sameB.copied == 1 && sameB.conflicts == 1, "checksum off: same-size different photo is kept (copied \(sameB.copied), called already there \(sameB.skipped))")
+let sameA2 = Ingest.run(files: lone("sameA", 1, old), options: quick, progress: { _ in }, cancelled: { false })
+check(sameA2.skipped == 1, "checksum off: the same photo is still skipped")
+
+// anything unreadable has to be reported, never counted as copied or left out quietly
+let locked = lone("locked", 4, old), lockOpts = IngestOptions(photoDest: tmp.appendingPathComponent("lockdest"), videoDest: nil, verify: true)
+_ = Ingest.run(files: locked, options: lockOpts, progress: { _ in }, cancelled: { false })
+let lockCopy = tmp.appendingPathComponent("lockdest/_A640001.ARW").path
+for path in [locked[0].path, lockCopy] { try! fm.setAttributes([.posixPermissions: 0], ofItemAtPath: path) }
+let lr = Ingest.run(files: locked, options: lockOpts, progress: { _ in }, cancelled: { false })
+check(lr.failed.count == 1 && lr.skipped == 0, "unreadable file is a failure, not 'already there' (failed \(lr.failed.count), skipped \(lr.skipped))")
+for path in [locked[0].path, lockCopy] { try! fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path) }
+_ = lone("badcard", 5, old)
+let badDir = tmp.appendingPathComponent("badcard/DCIM/101MSDCF"); try! fm.createDirectory(at: badDir, withIntermediateDirectories: true)
+fm.createFile(atPath: badDir.appendingPathComponent("_A640002.ARW").path, contents: Data(repeating: 6, count: 100))
+try! fm.setAttributes([.posixPermissions: 0], ofItemAtPath: badDir.path)
+let br = Ingest.run(files: Ingest.scan(cardPath: tmp.appendingPathComponent("badcard").path), options: quick, progress: { _ in }, cancelled: { false })
+check(br.failed.contains { $0.hasPrefix("101MSDCF") }, "unreadable card folder is reported (failed \(br.failed))")
+try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: badDir.path)
+
+// a re-run where everything is already there still leaves a line in the log
+check(Set(i2.destinations.map(\.lastPathComponent)) == ["ARW", "Camera"], "re-run knows both folders for the log (\(i2.destinations.count))")
+
+// the window redraws 10x a second while copying, so splitting a full card by day has to be quick
+let many = (0..<5_000).map { n in CardFile(path: "/x/\(n).ARW", relPath: "DCIM/\(n).ARW", size: 1, kind: .still, follows: nil, followsKind: nil,
+                                           created: old, modified: old.addingTimeInterval(Double(n % 3) * 86_400)) }
+let t0 = Date(); _ = Ingest.days(many); _ = Ingest.filter(many, skipping: [Ingest.day(old)]); let ms = Int(Date().timeIntervalSince(t0) * 1000)
+check(ms < 60, "5,000 files split by day in \(ms) ms")
+
 // audio recorder card (no DCIM)
 let rec = tmp.appendingPathComponent("zoom/STEREO/FOLDER01"); try! fm.createDirectory(at: rec, withIntermediateDirectories: true)
 fm.createFile(atPath: rec.appendingPathComponent("ZOOM0001.WAV").path, contents: Data(repeating: 1, count: 3_000))
@@ -133,6 +203,9 @@ check(Ingest.hasAudio(tmp.appendingPathComponent("zoom")) && ar.copied == 2 && a
 check(!ResolveApp.manifest(for: vbase).contains("/_card/"), "Resolve skips the _card folder")
 
 Ingest.appendLog(result: i1, cardName: "NO NAME", verified: true)
+var halted = i1; halted.cancelled = true; halted.unrouted = 3; Ingest.appendLog(result: halted, cardName: "NO NAME", verified: true)
+let logText = (try? String(contentsOf: pbase.appendingPathComponent("Saves/Ingest Log.txt"), encoding: .utf8)) ?? ""
+check(logText.split(separator: "\n").count == 2 && logText.hasSuffix("3 not copied (no folder for them), STOPPED before the end\n"), "a stopped run says so in the log")
 check(fm.fileExists(atPath: pbase.appendingPathComponent("Saves/Ingest Log.txt").path), "ingest log written in Saves")
 check(Planner.mediaSubfolders(base: pbase, medium: "photo").contains("ARW"), "media subfolder list")
 
