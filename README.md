@@ -1,14 +1,54 @@
 # Slate
 
-A small native Mac app (menu bar + window) for photographers and filmmakers who want every project to start the same way.
+<img src="Resources/Slate.iconset/icon_128x128@2x.png" width="96" alt="Slate icon">
 
-Pick a project type, type a name, and Slate builds the dated folder with the same structure every time. When you come back from a shoot, **Ingest card** copies the camera card into that project and checks every file.
+**Start every shoot with the same folders, and get every file off the card safely.**
 
-![icon](Resources/Slate.iconset/icon_256x256.png)
+Slate is a small native Mac app (menu bar + window) for photographers and filmmakers. Pick a project type, type a name, and it builds the
+dated folder with the same structure every time. When you come back from a shoot, **Ingest card** copies the camera card into that project and
+checks every file. It can also set up the matching Capture One catalog and DaVinci Resolve project.
+
+It is free, open source and has no dependencies. Nothing is uploaded: it makes no network connections and has no account.
+
+**Who it is for:** anyone who shoots photo and video alone or in a small team, and is tired of making folders by hand, wondering whether a card was
+fully copied, or finding three different layouts in last year's projects.
+
+## At a glance
+
+| | |
+|---|---|
+| **New project** | Dated folders from five editable project types, with a live preview |
+| **Ingest card** | Verified copy from cameras, drones, audio recorders and DJI mics, keeping the metadata |
+| **Second copy** | Every import is also copied to another drive, and checked |
+| **Safe to format?** | Checks by checksum that everything on a card is already in your projects |
+| **Capture One** | Makes the catalog, output folder and Job Name |
+| **DaVinci Resolve Studio** | Makes the project and bins, adds the clips, lines up mic audio by sound |
+
+## A typical shoot
+
+1. **Before:** New project → *Client job* → type the client and job. The folders appear, and the Capture One catalog too if you ticked it.
+2. **After:** put the card in and choose *Ingest card*. Pick the project, and the days if the card holds more than one shoot.
+3. **While it copies:** Slate checks each file, keeps the Mac awake and tells you when it is done.
+4. **Edit:** the catalog or Resolve project is already pointed at the right folders, so exports land in `Exports/`.
+5. **Before you reuse the card:** run *Safe to format?*.
+
+A photo project looks like this:
+
+```
+Photography/
+└── 2026/
+    └── 2026-10-08 Dance Recital/
+        ├── Media/
+        │   ├── ARW/        camera files
+        │   ├── Drone/
+        │   └── Phone/
+        ├── Saves/          catalogs, project files, Ingest Log.txt
+        └── Exports/        finished work
+```
 
 **Status:** early, built for one person's workflow. Used with real Sony and drone cards, and `./test.sh` covers the copy rules with simulated ones. Still, keep your card until you have checked your files.
 
-## What it does
+## Features in detail
 
 **New project**
 - Types: Photo shoot, Client job (Client + Job), Video project, Long project (month-based), Event or gig (photo + video together).
@@ -79,8 +119,34 @@ The icon is drawn in code: `swift Tools/make-icon.swift Resources/Slate.iconset 
 
 Settings live in `~/Library/Application Support/Slate/config.json`.
 
-## Not built yet
+| File | What is in it |
+|---|---|
+| `Sources/Core.swift` | Project types, names and folder creation |
+| `Sources/Ingest.swift` | Reading cards, copying, checksums |
+| `Sources/Safety.swift` | Second copy and *Safe to format?* |
+| `Sources/CaptureOne.swift`, `Resolve.swift` | The two editors |
+| `Sources/Notify.swift` | Notifications and permissions |
+| `Sources/App.swift` | The window and menu |
 
-Notarisation.
+## Questions
 
-MIT licence.
+**Will it touch my old projects?** No. It only creates new folders and copies files into the project you choose.
+
+**An import stopped halfway. What now?** Start the same import again. It skips what is already there and finishes the rest.
+
+**Do I need Capture One or Resolve?** No. Both are optional, and the folders and card import work without them. Resolve needs the paid Studio version.
+
+**Is the second copy a backup?** It is a second copy of imported media only. It does not cover `Saves/` and `Exports/`, so keep your normal backup too.
+
+**Which cameras work?** Cards with a standard `DCIM` folder, and Sony's `PRIVATE/M4ROOT` video folder. It has been used with real Sony and drone cards. Others follow the same layout but have not been tried.
+
+## Good to know
+
+- Not notarized, so the first launch takes an extra step. See [Download](#download).
+- Provided as is, without warranty. Keep your cards until you have checked your files.
+
+Found a bug? [Open an issue](../../issues) with your macOS version, camera, and what you expected to happen.
+
+## License
+
+[MIT](LICENSE)
