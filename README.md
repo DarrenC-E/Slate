@@ -25,8 +25,21 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 - Never overwrites. A same-named file with different content is kept aside in `_conflicts/`. Re-running skips what is already there, so an interrupted import is finished by starting it again.
 - A file or folder on the card that can't be read is reported as failed, never left out quietly.
 - Keeps the Mac awake while it copies, and asks before quitting halfway.
+- If Slate was killed during an import, it says so the next time it opens, with the same project and days already picked.
+- Mics with their own storage work too: a DJI Mic transmitter (`DJI_Audio_001` folder) or a small USB recorder goes to `Media/Audio`.
+- Checks that there is enough free space before it starts.
 - The card is never changed. Optional eject when everything verified.
 - Writes a one-line note to `Saves/Ingest Log.txt` so you can see what came from which card.
+
+**Second copy** (optional)
+- Pick a folder on another drive in Settings, and every import is copied there too, in the same folders and checked the same way. It is made from the copy on your Mac, so the card is read once and you can start editing while it runs.
+- If that drive isn't connected, the import still works and says there is only one copy. Starting the same import again later adds the missing one.
+- It covers imported media, not `Saves/` and `Exports/`.
+
+**Safe to format?**
+- Reads the whole card and looks for every file in all your projects, by checksum. It answers yes, or names the files that are only on the card. It changes nothing.
+
+**Notifications:** when an import finishes, when a card or mic is plugged in (both can be switched off), and always when something went wrong. Settings shows which macOS permissions Slate has and opens the right page to fix them.
 
 **Capture One** (if installed)
 - "Make a Capture One catalog" creates `Saves/<project>.cocatalog`, points its output at the project (so exports land in `Exports/`), sets the Job Name and sets import to "add in place".
@@ -36,6 +49,7 @@ Pick a project type, type a name, and Slate builds the dated folder with the sam
 **DaVinci Resolve Studio** (if installed)
 - "Make a DaVinci Resolve project" creates a project named like the folder, inside a year folder in your project library, with renders pointed at `Exports/`.
 - After an ingest it can open the project and add the new clips into bins that mirror `Media/`. Clips are referenced where they are; nothing is imported twice.
+- It can line up mic recordings in `Media/Audio` with the clips by sound (Resolve's own audio sync), keeping the camera sound. Clips already in a timeline are left alone. "Sync mic" in Recent does the same later.
 - "Save .drp" keeps a copy of the project in `Saves/` (never overwrites an earlier one).
 - An existing project is opened, never replaced. Needs Studio with *External scripting using: Local* (the free edition does not allow outside scripts).
 

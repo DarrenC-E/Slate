@@ -2,11 +2,25 @@
 // Values are passed as script arguments, never pasted into the script text.
 // SAFETY: an existing catalog is only opened. A new one is made only when Saves/ has none.
 import Foundation
+import CoreServices
 
 enum CaptureOne {
     static var isInstalled: Bool {
         ["/Applications/Capture One.app", NSHomeDirectory() + "/Applications/Capture One.app"]
             .contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// May Slate control Capture One? nil = can't tell, because macOS only answers while it is running.
+    /// With `ask`, macOS shows its question if it hasn't yet; that waits for the answer, so call it off the main thread.
+    static func access(ask: Bool) -> OSStatus? {
+        guard let path = ["/Applications/Capture One.app", NSHomeDirectory() + "/Applications/Capture One.app"]
+            .first(where: { FileManager.default.fileExists(atPath: $0) }), let id = Bundle(path: path)?.bundleIdentifier else { return nil }
+        var target = AEAddressDesc()
+        let made = id.withCString { AECreateDesc(typeApplicationBundleID, $0, id.utf8.count, &target) }
+        guard made == noErr else { return nil }
+        defer { AEDisposeDesc(&target) }
+        let s = AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, ask)
+        return s == OSStatus(procNotFound) ? nil : s
     }
 
     /// The project's catalog: the one already in Saves/ (preferring the folder's name), else where a new one goes.

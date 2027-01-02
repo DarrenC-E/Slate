@@ -21,8 +21,8 @@ check(cj.folderName == "2027-03-09 Acme Co - Spring Shoot", "client job name")
 check(cj.exportPrefix == "2027-03-09_Acme-Co_Spring-Shoot_", "client export prefix -> \(cj.exportPrefix)")
 check(cj.targets.count == 2, "client job both = 2 targets")
 
-let lp = Planner.plan(config: cfg, type: type("long-project"), medium: "video", date: d, name: "Ethan Documentary", client: "", job: "")!
-check(lp.folderName == "2027-03 Ethan Documentary", "long project month-only")
+let lp = Planner.plan(config: cfg, type: type("long-project"), medium: "video", date: d, name: "Harbour Documentary", client: "", job: "")!
+check(lp.folderName == "2027-03 Harbour Documentary", "long project month-only")
 check(Planner.plan(config: cfg, type: type("photo-shoot"), medium: "photo", date: d, name: "   ", client: "", job: "") == nil, "empty name -> no plan")
 
 // create, then prove a second run never touches existing files
@@ -209,6 +209,37 @@ check(logText.split(separator: "\n").count == 2 && logText.hasSuffix("3 not copi
 check(fm.fileExists(atPath: pbase.appendingPathComponent("Saves/Ingest Log.txt").path), "ingest log written in Saves")
 check(Planner.mediaSubfolders(base: pbase, medium: "photo").contains("ARW"), "media subfolder list")
 
+// ---- mics ----
+let mic = tmp.appendingPathComponent("mic"), micDir = mic.appendingPathComponent("DJI_Audio_001")
+try fm.createDirectory(at: micDir, withIntermediateDirectories: true)
+check(Ingest.isRecorder(mic, removable: false, ejectable: true, capacity: 8_000_000_000), "DJI mic found by its folder, also when empty")
+for n in ["DJI_17_20270309_031017.WAV", "DJI_18_20270309_034017.WAV", "._DJI_17_20270309_031017.WAV"] {
+    fm.createFile(atPath: micDir.appendingPathComponent(n).path, contents: Data(n.utf8))
+}
+let micRun = Ingest.run(files: Ingest.scan(cardPath: mic.path), options: IngestOptions(photoDest: nil, videoDest: nil, audioDest: tmp.appendingPathComponent("micdest/Media/Audio"), verify: true),
+                        progress: { _ in }, cancelled: { false })
+check(micRun.copied == 2 && micRun.failed.isEmpty && micRun.unrouted == 0, "mic recordings copied, macOS ._ files left (copied \(micRun.copied))")
+let plain = tmp.appendingPathComponent("usb"); try fm.createDirectory(at: plain, withIntermediateDirectories: true)
+fm.createFile(atPath: plain.appendingPathComponent("song.wav").path, contents: Data("x".utf8))
+check(Ingest.isRecorder(plain, removable: false, ejectable: true, capacity: 32_000_000_000), "small USB recorder counts")
+check(!Ingest.isRecorder(plain, removable: false, ejectable: true, capacity: 2_000_000_000_000), "big external drive with music is not a recorder")
+
+// ---- notification text ----
+var nr = IngestResult(); nr.copied = 35; nr.bytes = 21_400_000_000
+let fine = Ingest.notice(nr, project: "Gig", verified: true, leftOnCard: 0)
+check(fine?.problem == false && fine?.body == "Gig: 35 copied (21.4 GB), all checked.", "finished text -> \(fine?.body ?? "nil")")
+check(Ingest.notice(nr, project: "Gig", verified: true, leftOnCard: 9)?.body.contains("9 files from unticked days") == true, "unticked days are mentioned")
+nr.unrouted = 2; check(Ingest.notice(nr, project: "Gig", verified: true, leftOnCard: 0)?.problem == true, "files without a folder are a problem")
+nr.failed = ["a: x"]; check(Ingest.notice(nr, project: "Gig", verified: true, leftOnCard: 0)?.body.contains("1 file failed") == true, "failed files are a problem")
+nr.cancelled = true; check(Ingest.notice(nr, project: "Gig", verified: true, leftOnCard: 0) == nil, "Stop sends nothing")
+
+// ---- import cut off by a crash ----
+let mark = tmp.appendingPathComponent("marker/unfinished.json")
+let cut = Unfinished(projectID: "2027/Gig", year: "2027", projectName: "Gig", cardName: "CARD", cardPath: "/Volumes/CARD", skippedDays: ["2027-03-08"], started: d)
+check(Unfinished.load(from: mark) == nil, "no marker, nothing to report")
+cut.save(to: mark); check(Unfinished.load(from: mark) == cut, "marker survives"); Unfinished.clear(mark)
+check(Unfinished.load(from: mark) == nil, "marker gone after a normal end")
+
 // ---- Capture One catalog choice (no Capture One needed) ----
 let shoot = tmp.appendingPathComponent("2027-03-09 Dance Recital")
 try fm.createDirectory(at: shoot.appendingPathComponent("Saves"), withIntermediateDirectories: true)
@@ -249,6 +280,115 @@ check(Set(only2) == ["C0002.MP4", "C0002M01.XML", "MEDIAPRO.XML"], "newest day o
 let only1 = Ingest.filter(mf, skipping: [Ingest.day(day2)]).map { ($0.relPath as NSString).lastPathComponent }
 check(only1.contains("C0001M01.XML") && !only1.contains("C0002.MP4"), "a sidecar follows its clip even if dated later")
 check(Ingest.filter(mf, skipping: [Ingest.day(day1), Ingest.day(day2)]).isEmpty, "no days, nothing to copy")
+
+// ---- second copy on another drive ----
+let oldConfig = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Defaults.make())) as! [String: Any]
+check(oldConfig["backupRoot"] == nil, "a config from before the second copy has no such field")
+check((try? JSONDecoder().decode(Config.self, from: JSONSerialization.data(withJSONObject: oldConfig)))?.types.count == cfg.types.count, "and still loads")
+var bc = cfg
+check(Planner.backupState(bc, cardPath: "/Volumes/CARD") == .off, "no second drive set up")
+bc.backupRoot = tmp.path + "/Drive"
+check(Planner.backupState(bc, cardPath: "/Volumes/CARD") == .missing, "second drive not connected")
+check(!fm.fileExists(atPath: tmp.path + "/Drive"), "a missing drive's folder is never made on this Mac")
+try fm.createDirectory(atPath: tmp.path + "/Drive", withIntermediateDirectories: true)
+check(Planner.backupState(bc, cardPath: "/Volumes/CARD") == .sameDrive(URL(fileURLWithPath: tmp.path + "/Drive")), "same drive is noticed")
+check(Planner.backupState(bc, cardPath: tmp.path) == .onCard, "a folder on the card itself is refused")
+check(BackupState.ready(URL(fileURLWithPath: "/Volumes/My SSD/Backup")).name == "My SSD", "messages use the drive's name")
+let pv = URL(fileURLWithPath: cfg.videoRoot + "/2027/Gig/Media/Camera")
+check(Planner.backupURL(for: pv, bc)?.path == tmp.path + "/Drive/Videography/2027/Gig/Media/Camera", "same layout on the second drive")
+check(Planner.backupURL(for: URL(fileURLWithPath: "/elsewhere/x"), bc) == nil, "nothing outside the project folders is mapped")
+var sameNames = bc; sameNames.photoRoot = tmp.path + "/a/Work"; sameNames.videoRoot = tmp.path + "/b/Work"
+check(Planner.backupURL(for: URL(fileURLWithPath: tmp.path + "/a/Work/x"), sameNames) != Planner.backupURL(for: URL(fileURLWithPath: tmp.path + "/b/Work/x"), sameNames), "two roots with one name stay apart")
+
+let bcard = tmp.appendingPathComponent("BCARD")
+func put(_ base: URL, _ rel: String, _ text: String) {
+    let u = base.appendingPathComponent(rel); try! fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? fm.removeItem(at: u); fm.createFile(atPath: u.path, contents: Data(text.utf8))
+}
+for (rel, text) in [("DCIM/100MSDCF/A0001.ARW", "raw one"), ("PRIVATE/M4ROOT/CLIP/C0001.MP4", "clip one"), ("PRIVATE/M4ROOT/CLIP/C0001M01.XML", "side one"),
+                    ("PRIVATE/M4ROOT/CLIP/C0002.MP4", "clip two"), ("PRIVATE/M4ROOT/MEDIAPRO.XML", "index"), ("TX01/DJI_01.WAV", "sound")] { put(bcard, rel, text) }
+let gigP = URL(fileURLWithPath: cfg.photoRoot + "/2027/Gig/Media/ARW"), gigV = URL(fileURLWithPath: cfg.videoRoot + "/2027/Gig/Media/Camera")
+let bo = IngestOptions(photoDest: gigP, videoDest: gigV, audioDest: gigV.deletingLastPathComponent().appendingPathComponent("Audio"), verify: true)
+put(gigV, "C0002.MP4", "CLIP TWO")     // another clip with the same name and size is already there
+let bf = Ingest.scan(cardPath: bcard.path)
+let first = Ingest.run(files: bf, options: bo, progress: { _ in }, cancelled: { false })
+check(first.failed.isEmpty && first.landed.count == bf.count && first.conflicts == 1, "every file's place on this Mac is known")
+let hidden = tmp.appendingPathComponent("BCARD-out"); try fm.moveItem(at: bcard, to: hidden)     // the card can be gone by now
+let b2 = Ingest.secondCopy(bf, from: first, options: Ingest.backupOptions(bo, bc), progress: { _ in }, cancelled: { false })
+try fm.moveItem(at: hidden, to: bcard)
+check(b2.copied == bf.count && b2.failed.isEmpty, "second copy is made from this Mac, not the card (\(b2.copied) of \(bf.count)) \(b2.failed)")
+func read(_ p: String) -> String? { fm.contents(atPath: tmp.path + "/Drive/" + p).map { String(decoding: $0, as: UTF8.self) } }
+check(read("Photography/2027/Gig/Media/ARW/A0001.ARW") == "raw one" && read("Videography/2027/Gig/Media/Audio/DJI_01.WAV") == "sound", "photos and sound land in the same layout")
+check(read("Videography/2027/Gig/Media/Camera/C0001M01.XML") == "side one", "sidecars come along")
+let b3 = Ingest.secondCopy(bf, from: first, options: Ingest.backupOptions(bo, bc), progress: { _ in }, cancelled: { false })
+check(b3.copied == 0 && b3.skipped == bf.count, "a second run copies nothing")
+check(Ingest.secondCopy(bf, from: first, options: Ingest.backupOptions(bo, bc), progress: { _ in }, cancelled: { true }).cancelled, "Stop works in the second copy")
+var s2 = IngestResult(); s2.copied = 3
+var fineR = IngestResult(); fineR.copied = 3
+check(Ingest.notice(fineR, project: "Gig", verified: true, leftOnCard: 0, second: s2)?.body.contains("Second copy made") == true, "notification mentions the second copy")
+check(Ingest.notice(fineR, project: "Gig", verified: true, leftOnCard: 0, driveMissing: true)?.body.contains("One copy only") == true, "and a drive that wasn't there")
+s2.failed = ["x"]; check(Ingest.notice(fineR, project: "Gig", verified: true, leftOnCard: 0, second: s2)?.problem == true, "a failed second copy is a problem")
+
+// ---- room on the drive ----
+func sized(_ n: String, _ k: FileKind, _ s: Int64) -> CardFile { CardFile(path: "/c/" + n, relPath: n, size: s, kind: k, follows: nil, followsKind: nil, created: d, modified: d) }
+let big = [sized("z1.MP4", .video, 9_000_000_000), sized("z2.ARW", .still, 2_000_000_000)]
+check(Ingest.spaceProblem(big, bo, on: "this Mac", free: 12_000_000_000) != nil, "too little room is caught, photos and video added up")
+check(Ingest.spaceProblem(big, bo, on: "this Mac", free: 14_000_000_000) == nil, "enough room is fine")
+check(Ingest.spaceProblem(bf, bo, on: "this Mac", free: 0) == nil, "files already there need no room")
+check((Planner.freeSpace(gigP.appendingPathComponent("not/made/yet")) ?? 0) > 0, "free space is known before the folder exists")
+
+// ---- Safe to format? ----
+let roots = [cfg.photoRoot, cfg.videoRoot].map { URL(fileURLWithPath: $0) }, drive = URL(fileURLWithPath: tmp.path + "/Drive")
+func checkCard(_ backup: URL? = nil, stop: Bool = false) -> CardCheck { CardCheck.run(Ingest.scan(cardPath: bcard.path), roots: roots, backup: backup, progress: { _ in }, cancelled: { stop }) }
+let k1 = checkCard(drive)
+check(k1.ok && k1.total == 5 && k1.second == 5, "all on this Mac and on the second drive \(k1)")
+check(k1.projects == ["Gig"] && k1.text(card: "CARD", second: "Drive").title == "Safe to format", "says yes, and where")
+check(checkCard().text(card: "CARD", second: nil).body.contains("one copy"), "says so when there is only one copy")
+put(bcard, "PRIVATE/M4ROOT/MEDIAPRO.XML", "INDEX")
+let k2 = checkCard(); check(k2.ok && k2.otherInfo == 1, "a rewritten camera index doesn't block")
+put(bcard, "PRIVATE/M4ROOT/CLIP/C0003.MP4", "clip three")
+let k3 = checkCard(); check(!k3.ok && k3.missing == ["PRIVATE/M4ROOT/CLIP/C0003.MP4"], "a clip that was never copied blocks")
+check(k3.text(card: "CARD", second: nil).title == "Don't format this card yet" && k3.text(card: "CARD", second: nil).body.contains("C0003.MP4"), "and is named")
+try fm.removeItem(at: bcard.appendingPathComponent("PRIVATE/M4ROOT/CLIP/C0003.MP4"))
+put(gigP, "A0001.ARW", "RAW ONE")
+let k4 = checkCard(drive); check(!k4.ok && k4.missing.count == 1, "same name and size with other content is not a copy, and the second drive alone doesn't count")
+put(gigP, "A0001.ARW", "raw one")
+put(gigV, "C0001M01.XML", "side two"); check(!checkCard().ok, "a clip's own sidecar has to match too"); put(gigV, "C0001M01.XML", "side one")
+let noRead = bcard.appendingPathComponent("DCIM/100MSDCF/A0001.ARW")
+try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: noRead.path)
+let k5 = checkCard(); check(!k5.ok && k5.unreadable.count == 1, "a file that can't be read blocks")
+try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: noRead.path)
+let k6 = checkCard(stop: true); check(!k6.ok && k6.text(card: "CARD", second: nil).title == "Check stopped", "a stopped check never says yes")
+check(!CardCheck.run([], roots: roots, backup: nil, progress: { _ in }, cancelled: { false }).ok, "an empty card never says yes")
+check(checkCard().ok, "and back to yes")
+
+// ---- mic sync: the real script against a stand-in for Resolve ----
+let sp = tmp.appendingPathComponent("Videography/2027/2027-03-10 Interview")
+for (rel, text) in [("Media/Camera/C0001.MP4", "v"), ("Media/Camera/C0002.MP4", "v"), ("Media/Camera/silent.MP4", "v"), ("Media/Audio/DJI_01.WAV", "a"), ("Media/Audio/DJI_02.wav", "a"), ("Media/Audio/edited mix.wav", "a"), ("Media/Audio/notes.txt", "a")] { put(sp, rel, text) }
+check(ResolveApp.micFiles(sp).map { ($0 as NSString).lastPathComponent } == ["DJI_01.WAV", "DJI_02.wav"], "the mic's own files are used, not an edited mix")
+check(ResolveApp.micFiles(vp).isEmpty, "no mic files, nothing to line up")
+if let lua = ["/opt/homebrew/bin/lua", "/usr/local/bin/lua", ResolveApp.fuscript].first(where: { fm.isExecutableFile(atPath: $0) }) {
+    let mock = try String(contentsOfFile: "Tests/resolve-mock.lua", encoding: .utf8)
+    let f = tmp.appendingPathComponent("sync.lua"), list = tmp.appendingPathComponent("m.tsv"), mics = tmp.appendingPathComponent("mics.txt")
+    try (mock + ResolveApp.script).write(to: f, atomically: true, encoding: .utf8)
+    func sync(_ action: String, _ extra: [String: String] = [:], project: URL = sp) throws -> String {
+        try ResolveApp.manifest(for: project).write(to: list, atomically: true, encoding: .utf8)
+        try ResolveApp.micFiles(project).joined(separator: "\n").write(to: mics, atomically: true, encoding: .utf8)
+        let p = Process(), out = Pipe(); p.executableURL = URL(fileURLWithPath: lua)
+        p.arguments = lua.hasSuffix("fuscript") ? ["-l", "lua", f.path] : [f.path]
+        p.environment = ["SLATE_ACTION": action, "SLATE_NAME": "Interview", "SLATE_YEAR": "2027", "SLATE_DIR": project.path, "SLATE_MANIFEST": list.path, "SLATE_MICS": mics.path].merging(extra) { $1 }
+        p.standardOutput = out; p.standardError = out; try p.run()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit(); return text
+    }
+    let y1 = try sync("sync")
+    check(y1.contains("video=2 audio=2 mode=waveform channel=-1 keep=true meta=true"), "clips with sound + both mics, camera sound kept -> \(y1)")
+    check(y1.contains("SLATE_OK") && y1.contains("lined up with 2 of 2"), "result is counted")
+    let y2 = try sync("sync", ["MOCK_USED": ResolveApp.manifest(for: sp).components(separatedBy: "\t").first { $0.contains("C0001.MP4") }!.components(separatedBy: "\n")[0]])
+    check(y2.contains("video=1 audio=2") && y2.contains("1 clip(s) already in a timeline were left alone"), "a clip in a timeline is left alone -> \(y2)")
+    check(try sync("sync", ["MOCK_NOMATCH": "1"]).contains("didn't match any clip"), "no match is said plainly")
+    check(try !sync("import").contains("MOCK"), "a plain import never syncs")
+    check(try sync("sync", project: vp).contains("No mic recordings found"), "no recordings, no sync")
+} else { print("skip mic sync script: no Lua on this Mac") }
 
 try? FileManager.default.removeItem(at: tmp)   // test scratch dir only
 print(failed == 0 ? "ALL PASSED" : "\(failed) FAILED"); exit(failed == 0 ? 0 : 1)

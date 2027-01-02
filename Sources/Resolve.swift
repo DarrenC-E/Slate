@@ -7,7 +7,7 @@ enum ResolveApp {
     static let fuscript = app + "/Contents/Libraries/Fusion/fuscript"
     static var isInstalled: Bool { FileManager.default.fileExists(atPath: fuscript) }
 
-    enum Action: String { case open, importMedia = "import", drp }
+    enum Action: String { case open, importMedia = "import", drp, sync }   // sync = import + line up mic audio
     struct Failure: Error { var message: String }
 
     static func year(of project: URL) -> String { project.deletingLastPathComponent().lastPathComponent }
@@ -23,15 +23,23 @@ enum ResolveApp {
             let dir = media.appendingPathComponent(bin)
             guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
             lines.append("\(bin)\t")
-            let files = (fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])?
-                .allObjects as? [URL]) ?? []
-            for f in files.sorted(by: { $0.path < $1.path }) where wanted.contains(f.pathExtension.lowercased()) && !f.path.contains("/_card/") {
-                lines.append("\(bin)\t\(f.path)")
-            }
+            for f in clips(in: dir) { lines.append("\(bin)\t\(f.path)") }
         }
         return lines.joined(separator: "\n")
     }
+    /// Everything that finds files for Resolve goes through here, so one file always has one spelling of its path.
+    private static func clips(in dir: URL) -> [URL] {
+        let all = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])?.allObjects as? [URL] ?? []
+        return all.filter { wanted.contains($0.pathExtension.lowercased()) && !$0.path.contains("/_card/") }.sorted { $0.path < $1.path }
+    }
     static let wanted: Set<String> = ["mp4", "mov", "mts", "m2ts", "mxf", "avi", "braw", "wav", "mp3", "aif", "aiff", "m4a", "png", "jpg", "jpeg"]
+
+    /// Mic recordings in Media/Audio. Edited versions often sit next to them, so files named by the mic itself win.
+    static func micFiles(_ project: URL) -> [String] {
+        let all = clips(in: project.appendingPathComponent("Media/Audio")).filter { $0.pathExtension.lowercased() == "wav" }
+        let raw = all.filter { let n = $0.lastPathComponent.uppercased(); return n.hasPrefix("DJI_") || n.hasPrefix("TX") }
+        return (raw.isEmpty ? all : raw).map(\.path)
+    }
 
     /// A .drp name in Saves/ that doesn't exist yet (never overwrite an earlier copy).
     static func drpURL(for project: URL, date: Date = Date()) -> URL {
@@ -51,8 +59,10 @@ enum ResolveApp {
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }   // our own temp folder: the script and file list
         let lua = work.appendingPathComponent("slate.lua"), list = work.appendingPathComponent("media.tsv")
+        let mics = work.appendingPathComponent("mics.txt")
         try script.write(to: lua, atomically: true, encoding: .utf8)
-        try (action == .importMedia ? manifest(for: project) : "").write(to: list, atomically: true, encoding: .utf8)
+        try (action == .importMedia || action == .sync ? manifest(for: project) : "").write(to: list, atomically: true, encoding: .utf8)
+        try (action == .sync ? micFiles(project).joined(separator: "\n") : "").write(to: mics, atomically: true, encoding: .utf8)
         if action != .drp { try fm.createDirectory(at: project.appendingPathComponent("Exports"), withIntermediateDirectories: true) }
         try fm.createDirectory(at: project.appendingPathComponent("Saves"), withIntermediateDirectories: true)
 
@@ -62,6 +72,7 @@ enum ResolveApp {
         env["SLATE_YEAR"] = year(of: project)
         env["SLATE_DIR"] = project.path
         env["SLATE_MANIFEST"] = list.path
+        env["SLATE_MICS"] = mics.path
         env["SLATE_DRP"] = drpURL(for: project).path
 
         var started = false
@@ -91,7 +102,7 @@ enum ResolveApp {
         text.split(separator: "\n").first { $0.hasPrefix(tag + "\t") }.map { String($0.dropFirst(tag.count + 1)) }
     }
 
-    private static let script = #"""
+    static let script = #"""
     local env = os.getenv
     local action, name, year, dir = env("SLATE_ACTION"), env("SLATE_NAME"), env("SLATE_YEAR"), env("SLATE_DIR")
     local function fail(m) print("SLATE_ERR\t" .. m) os.exit(1) end
@@ -137,7 +148,7 @@ enum ResolveApp {
     if made then project:SetRenderSettings({ TargetDir = dir .. "/Exports" }) end
 
     local added, rates = 0, {}
-    if action == "import" then
+    if action == "import" or action == "sync" then
       local mp = project:GetMediaPool()
       local root = mp:GetRootFolder()
       local have = {}
@@ -169,10 +180,49 @@ enum ResolveApp {
       end
       mp:SetCurrentFolder(root)
     end
+
+    -- Line up mic recordings with the clips by sound. Camera sound stays as extra channels.
+    -- Clips that are already in a timeline are left alone, so an edit in progress never changes.
+    local synced = ""
+    if action == "sync" then
+      local isMic, mics, clips, used = {}, {}, {}, 0
+      for path in io.lines(env("SLATE_MICS")) do isMic[path] = true end
+      local mp = project:GetMediaPool()
+      local function collect(folder)
+        for _, c in ipairs(folder:GetClipList() or {}) do
+          local kind = c:GetClipProperty("Type") or ""
+          if isMic[c:GetClipProperty("File Path")] then
+            table.insert(mics, c)
+          elseif kind:find("Video") and kind:find("Audio") and (c:GetClipProperty("Synced Audio") or "") == "" then
+            if (tonumber(c:GetClipProperty("Usage")) or 0) > 0 then used = used + 1 else table.insert(clips, c) end
+          end
+        end
+        for _, s in ipairs(folder:GetSubFolderList() or {}) do collect(s) end
+      end
+      collect(mp:GetRootFolder())
+      local left = used > 0 and (" " .. used .. " clip(s) already in a timeline were left alone.") or ""
+      if #mics == 0 then synced = " No mic recordings found in Media/Audio."
+      elseif #clips == 0 then synced = " No clips to line up." .. left
+      else
+        local all = {}
+        for _, c in ipairs(clips) do table.insert(all, c) end
+        for _, c in ipairs(mics) do table.insert(all, c) end
+        local worked = mp:AutoSyncAudio(all, {
+          [r.AUDIO_SYNC_MODE] = r.AUDIO_SYNC_WAVEFORM,
+          [r.AUDIO_SYNC_CHANNEL_NUMBER] = r.AUDIO_SYNC_CHANNEL_AUTOMATIC,
+          [r.AUDIO_SYNC_RETAIN_EMBEDDED_AUDIO] = true,
+          [r.AUDIO_SYNC_RETAIN_VIDEO_METADATA] = true,
+        })
+        local n = 0
+        for _, c in ipairs(clips) do if (c:GetClipProperty("Synced Audio") or "") ~= "" then n = n + 1 end end
+        if n > 0 then synced = " Mic audio lined up with " .. n .. " of " .. #clips .. " clip(s), camera sound kept." .. left
+        else synced = " Mic audio didn't match any clip by sound" .. (worked and "." or " (Resolve could not sync them).") .. left end
+      end
+    end
     pm:SaveProject()
 
     local msg = made and ("Resolve project made in the " .. year .. " folder, renders set to Exports/.") or "Opened the project in Resolve."
-    if action == "import" then
+    if action == "import" or action == "sync" then
       msg = msg .. " Added " .. added .. " new clip(s)."
       local list, projectRate = {}, tonumber(project:GetSetting("timelineFrameRate"))
       local differs = false
@@ -181,6 +231,6 @@ enum ResolveApp {
         msg = msg .. " Footage is " .. table.concat(list, "/") .. " fps but the project is " .. projectRate .. ": set it before your first timeline."
       end
     end
-    print("SLATE_OK\t" .. msg)
+    print("SLATE_OK\t" .. msg .. synced)
     """#
 }

@@ -25,6 +25,7 @@ struct Config: Codable {
     var videoRoot: String
     var types: [LayoutType]
     var recent: [Recent]
+    var backupRoot: String?    // second copy goes here; nil = not set up
 }
 
 enum Defaults {
@@ -73,6 +74,27 @@ enum Persistence {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let d = try? enc.encode(c) { try? d.write(to: file, options: .atomic) }
+    }
+}
+
+/// Written when an import starts, removed when it ends. Still there at launch = Slate was killed halfway.
+struct Unfinished: Codable, Equatable {
+    var projectID: String, year: String, projectName: String
+    var cardName: String, cardPath: String
+    var skippedDays: [String]
+    var started: Date
+
+    static var url: URL { Persistence.url.deletingLastPathComponent().appendingPathComponent("unfinished-import.json") }
+    func save(to file: URL = url) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let d = try? JSONEncoder().encode(self) { try? d.write(to: file, options: .atomic) }
+    }
+    static func load(from file: URL = url) -> Unfinished? {
+        (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Unfinished.self, from: $0) }
+    }
+    static func clear(_ file: URL = url) { try? FileManager.default.removeItem(at: file) }   // our own marker file
+    var message: String {
+        "The last import into \(projectName) didn't finish. Put the card (\(cardName)) in and press Start ingest: it skips what is already there."
     }
 }
 

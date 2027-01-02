@@ -10,10 +10,22 @@ struct SlateApp: App {
         Window("Slate", id: "main") {
             MainView().environmentObject(store).frame(minWidth: 860, minHeight: 560)
         }
-        MenuBarExtra("Slate", systemImage: "folder.badge.plus") {
+        MenuBarExtra {
             MenuView().environmentObject(store)
+        } label: {
+            MenuIcon().environmentObject(store)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// The menu bar icon is always there, so it also holds the way to open the window from a notification.
+struct MenuIcon: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Image(systemName: "folder.badge.plus").accessibilityLabel("Slate")
+            .onAppear { store.showWindow = { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) } }
     }
 }
 
@@ -35,8 +47,10 @@ extension View {
 /// Quitting during a copy asks first, then stops cleanly (no half file left, and the log says it stopped).
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var store: Store?
+    func applicationDidFinishLaunching(_ n: Notification) { Notifier.shared.start(); Self.store?.tellUnfinished() }
+    func applicationDidBecomeActive(_ n: Notification) { Notifier.shared.refresh() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let store = Self.store, store.running else { return .terminateNow }
+        guard let store = Self.store, store.running, !store.checking else { return .terminateNow }   // a check writes nothing
         let a = NSAlert()
         a.messageText = "Slate is still copying the card"
         a.informativeText = "If you quit now, the rest stays only on the card. Start ingest again later to finish it."
@@ -83,9 +97,29 @@ final class Store: ObservableObject {
     @Published var ejectAfter = false
     @Published var running = false
     @Published var progress = IngestProgress()
+    @Published var phase = ""
+    @Published var checking = false          // "Safe to format?" is running
+    @Published var checkTitle = ""
+    @Published var checkBody = ""
+    @Published var checkOK = false
+    @Published var secondCopy = UserDefaults.standard.object(forKey: "secondCopy") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(secondCopy, forKey: "secondCopy") }
+    }
+    @Published var syncMics = UserDefaults.standard.object(forKey: "syncMics") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(syncMics, forKey: "syncMics") }
+    }
     @Published var ingestMessage = ""
     @Published var lastDest: [URL] = []
     private let cancelFlag = CancelFlag()
+    @Published var unfinished: Unfinished?   // an import that was cut off by a crash
+    @Published var cardBlocked = false       // macOS doesn't let Slate read the card
+    var showWindow: () -> Void = {}
+    @Published var notifyFinished = UserDefaults.standard.object(forKey: "notifyFinished") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(notifyFinished, forKey: "notifyFinished") }
+    }
+    @Published var notifyCard = UserDefaults.standard.object(forKey: "notifyCard") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(notifyCard, forKey: "notifyCard") }
+    }
     var quitWhenStopped = false
     private var scanID = 0                   // only the newest scan may fill the list
     private var today = Date()
@@ -116,10 +150,11 @@ final class Store: ObservableObject {
         resolveMessage = "Talking to DaVinci Resolve… (it can take a minute to start)"
         resolveQueue.async { [weak self] in
             let text: String
-            do { text = try ResolveApp.run(action, project: project) }
+            var ok = false
+            do { text = try ResolveApp.run(action, project: project); ok = true }
             catch let f as ResolveApp.Failure { text = f.message }
             catch { text = "Resolve: \(error.localizedDescription)" }
-            DispatchQueue.main.async { self?.resolveMessage = text }
+            DispatchQueue.main.async { self?.resolveMessage = text; if !ok { Notifier.shared.send(id: "resolve", title: "Resolve step didn't work", body: text, problem: true) } }
         }
     }
 
@@ -128,10 +163,11 @@ final class Store: ObservableObject {
         catalogMessage = "Talking to Capture One…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let text: String
-            do { text = try CaptureOne.openOrCreate(project: project, importMedia: importMedia) }
+            var ok = false
+            do { text = try CaptureOne.openOrCreate(project: project, importMedia: importMedia); ok = true }
             catch let f as CaptureOne.Failure { text = f.message }
             catch { text = "Capture One: \(error.localizedDescription)" }
-            DispatchQueue.main.async { self?.catalogMessage = text }
+            DispatchQueue.main.async { self?.catalogMessage = text; if !ok { Notifier.shared.send(id: "captureone", title: "Capture One step didn't work", body: text, problem: true) } }
         }
     }
 
@@ -140,12 +176,36 @@ final class Store: ObservableObject {
         config = c
         typeID = c.types.first?.id ?? ""
         let nc = NSWorkspace.shared.notificationCenter
-        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
-            nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.refreshCards() }
-        }
+        nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in self?.cardsChanged() }
+        nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in self?.cardsChanged() }
         NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in self?.rollDate() }
         AppDelegate.store = self
+        if let u = Unfinished.load() { unfinished = u; year = u.year; projectID = u.projectID; page = .ingest }
+        Notifier.shared.clicked = { [weak self] path in
+            guard let self else { return }
+            self.page = .ingest
+            if let path, !self.running, self.cards.contains(where: { $0.path == path }) { self.cardPath = path }
+            self.showWindow()
+        }
         refreshCards()
+    }
+
+    func tellUnfinished() {
+        guard let u = unfinished else { return }
+        Notifier.shared.send(id: "unfinished", title: "Last import didn't finish", body: u.message, problem: true)
+    }
+    func dismissUnfinished() { unfinished = nil; Unfinished.clear(); Notifier.shared.remove(id: "unfinished") }
+
+    /// A volume came or went: say so when it is a card, and take the message away again when it leaves.
+    func cardsChanged() {
+        let before = cards
+        refreshCards()
+        for c in before where !cards.contains(c) { Notifier.shared.remove(id: "card-" + c.path) }
+        guard notifyCard && !running else { return }
+        for c in cards where !before.contains(c) {
+            Notifier.shared.send(id: "card-" + c.path, title: c.recorder ? "Mic or recorder found" : "Camera card found",
+                                 body: "“\(c.name)” is ready. Click to import it.", cardPath: c.path)
+        }
     }
 
     /// Slate can stay open in the menu bar for weeks: keep "today" today, unless another date was picked.
@@ -174,18 +234,55 @@ final class Store: ObservableObject {
 
     func refreshCards() {
         cards = Ingest.detectCards()
-        if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = []; skippedDays = [] }
+        if !cards.contains(where: { $0.path == cardPath }) { cardPath = cards.first?.path ?? ""; cardFiles = []; resetDays(); clearCheck() }
         if cardPath.isEmpty || cardFiles.isEmpty { scanCard() }
     }
+
+    var backupState: BackupState { Planner.backupState(config, cardPath: cardPath) }
+    /// The answer is about one card, so it goes away with that card.
+    func clearCheck() { checkTitle = ""; checkBody = ""; checkOK = false; Notifier.shared.remove(id: "check") }
+
+    func startCheck() {
+        guard let card, !running, !cardFiles.isEmpty else { return }
+        clearCheck()
+        let files = cardFiles, name = card.name, path = card.path
+        let roots = [config.photoRoot, config.videoRoot].map(Planner.expand)
+        // A folder on the same drive isn't a real second copy, so it doesn't count as one here.
+        let drive: URL? = if case .ready(let u) = backupState { u } else { nil }
+        running = true; checking = true; phase = "Checking the card against your projects"; progress = IngestProgress(); cancelFlag.reset()
+        let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Checking a camera card")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let c = CardCheck.run(files, roots: roots, backup: drive, progress: self.reporter(), cancelled: { self.cancelFlag.value })
+            DispatchQueue.main.async {
+                ProcessInfo.processInfo.endActivity(awake)
+                self.running = false; self.checking = false; self.phase = ""
+                guard self.cardPath == path else { return }      // the card was pulled out meanwhile
+                let t = c.text(card: name, second: drive.map(BackupState.driveName))
+                self.checkTitle = t.title; self.checkBody = t.body; self.checkOK = c.ok
+                if !c.cancelled && (!c.ok || self.notifyFinished) { Notifier.shared.send(id: "check", title: t.title, body: t.body, problem: !c.ok) }
+            }
+        }
+    }
+
+    /// Passes progress on to the window, at most 10 times a second.
+    private func reporter() -> (IngestProgress) -> Void {
+        var last = Date.distantPast
+        return { pr in if Date().timeIntervalSince(last) > 0.1 { last = Date(); DispatchQueue.main.async { self.progress = pr } } }
+    }
+
+    /// All days on, except when picking up an import that was cut off: then the same days as last time.
+    func resetDays() { skippedDays = unfinished.map { $0.cardPath == cardPath ? Set($0.skippedDays) : [] } ?? [] }
 
     func scanCard() {
         let path = cardPath
         scanID += 1; let id = scanID
-        guard !path.isEmpty else { cardFiles = []; scanning = false; return }
+        guard !path.isEmpty else { cardFiles = []; scanning = false; cardBlocked = false; return }
         scanning = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let files = Ingest.scan(cardPath: path)
-            DispatchQueue.main.async { guard let self, self.scanID == id else { return }; self.cardFiles = files; self.scanning = false }
+            let blocked = files.isEmpty && (try? FileManager.default.contentsOfDirectory(atPath: path)) == nil
+            DispatchQueue.main.async { guard let self, self.scanID == id else { return }; self.cardFiles = files; self.scanning = false; self.cardBlocked = blocked }
         }
     }
 
@@ -206,20 +303,43 @@ final class Store: ObservableObject {
         let catalogProject = (hasCaptureOne && openAfterIngest && photoDest != nil) ? p.photo : nil
         let importEverything = importAll
         let resolveProject = (hasResolve && resolveAfterIngest && (videoDest != nil || audioDest != nil)) ? p.video : nil
+        let resolveAction: ResolveApp.Action = syncMics && (audioDest != nil || p.video.map { !ResolveApp.micFiles($0).isEmpty } == true) ? .sync : .importMedia
+        let backup = secondCopy ? backupState : .off
+        let backupOpts = backup.url.map { _ in Ingest.backupOptions(opts, config) }
+        if let problem = Ingest.spaceProblem(files, opts, on: "this Mac")
+            ?? backupOpts.flatMap({ Ingest.spaceProblem(files, $0, on: backup.name) }).map({ $0 + " Make room there, or untick the second copy." }) {
+            ingestMessage = problem; lastDest = []; return
+        }
+        clearCheck()
         catalogMessage = ""; resolveMessage = ""
-        running = true; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
+        Unfinished(projectID: p.id, year: p.year, projectName: p.name, cardName: name, cardPath: card.path, skippedDays: skippedDays.sorted(), started: Date()).save()
+        unfinished = nil
+        Notifier.shared.remove(id: "card-" + card.path); Notifier.shared.remove(id: "unfinished")
+        running = true; phase = "Copying to this Mac"; ingestMessage = ""; progress = IngestProgress(); cancelFlag.reset()
         // Keeps the Mac from falling asleep halfway through a long copy.
         let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Copying a camera card")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            var last = Date.distantPast
-            let r = Ingest.run(files: files, options: opts, progress: { pr in
-                if Date().timeIntervalSince(last) > 0.1 { last = Date(); DispatchQueue.main.async { self.progress = pr } }
-            }, cancelled: { self.cancelFlag.value })
+            let r = Ingest.run(files: files, options: opts, progress: self.reporter(), cancelled: { self.cancelFlag.value })
             Ingest.appendLog(result: r, cardName: name, verified: verified)
+            // Runs once, as soon as the files are on the Mac: editing can start while the second copy is still being made.
+            let openApps = {
+                guard !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 else { return }
+                if let catalogProject { self.captureOne(catalogProject, importMedia: importEverything) }
+                if let resolveProject { self.resolve(resolveProject, resolveAction) }
+            }
+            var second: IngestResult?
+            if let backupOpts, !r.cancelled, !r.landed.isEmpty {
+                let drive = backup.name
+                DispatchQueue.main.async { self.phase = "Second copy to \(drive). The files are on this Mac, you can start editing."; self.progress = IngestProgress(); openApps() }
+                let s = Ingest.secondCopy(files, from: r, options: backupOpts, progress: self.reporter(), cancelled: { self.cancelFlag.value })
+                Ingest.appendLog(result: s, cardName: name, verified: verified)
+                second = s
+            }
+            Unfinished.clear()
             DispatchQueue.main.async {
                 ProcessInfo.processInfo.endActivity(awake)
-                self.running = false; self.lastDest = r.destinations
+                self.running = false; self.phase = ""; self.lastDest = r.destinations
                 if self.quitWhenStopped { NSApp.reply(toApplicationShouldTerminate: true); return }
                 let gb = String(format: "%.1f GB", Double(r.bytes) / 1_000_000_000)
                 var m = r.cancelled ? "Stopped. " : ""
@@ -229,15 +349,18 @@ final class Store: ObservableObject {
                 if r.unrouted > 0 { m += " \(r.unrouted) files were not copied (this project has no folder for them)." }
                 if !r.failed.isEmpty { m += "\n" + r.failed.prefix(5).joined(separator: "\n") }
                 if leftOnCard > 0 { m += " \(leftOnCard) files from unticked days were not copied here: don't format the card until those are safe too." }
+                if let s = second {
+                    m += "\nSecond copy on \(backup.name): \(s.copied) copied, \(s.skipped) already there, \(s.failed.count) failed\(s.cancelled ? ", stopped early" : "")."
+                    if !s.failed.isEmpty, let u = backup.url, !FileManager.default.fileExists(atPath: u.path) { m += " The drive was disconnected. Plug it in and press Start ingest again to finish it." }
+                    else if !s.failed.isEmpty { m += "\n" + s.failed.prefix(5).joined(separator: "\n") }
+                } else if backup == .missing { m += "\nNo second copy: that drive isn't connected. Plug it in and press Start ingest again to add it." }
                 m += "\nThe card was not changed."
                 self.ingestMessage = m
-                if let catalogProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
-                    self.captureOne(catalogProject, importMedia: importEverything)
+                if let n = Ingest.notice(r, project: p.name, verified: verified, leftOnCard: leftOnCard, second: second, driveMissing: backup == .missing), n.problem || self.notifyFinished {
+                    Notifier.shared.send(id: "import", title: n.title, body: n.body, problem: n.problem)
                 }
-                if let resolveProject, !r.cancelled, r.failed.isEmpty, r.copied + r.skipped > 0 {
-                    self.resolve(resolveProject, .importMedia)
-                }
-                if eject && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 && leftOnCard == 0 {
+                if second == nil { openApps() }
+                if eject && second?.cancelled != true && second?.failed.isEmpty != false && !r.cancelled && r.failed.isEmpty && r.unrouted == 0 && leftOnCard == 0 {
                     do { try NSWorkspace.shared.unmountAndEjectDevice(at: cardURL) }
                     catch { self.ingestMessage += " It could not be ejected, so eject it in Finder." }
                 }
@@ -450,6 +573,10 @@ struct RecentList: View {
                     if store.hasResolve && r.path.hasPrefix(Planner.expand(store.config.videoRoot).path + "/") {
                         Button("Resolve") { store.resolve(URL(fileURLWithPath: r.path), .open) }.secondaryAction()
                         Button("Save .drp") { store.resolve(URL(fileURLWithPath: r.path), .drp) }.secondaryAction()
+                        if !ResolveApp.micFiles(URL(fileURLWithPath: r.path)).isEmpty {
+                            Button("Sync mic") { store.resolve(URL(fileURLWithPath: r.path), .sync) }.secondaryAction()
+                                .help("Lines up the recordings in Media/Audio with the clips, by sound. Clips already in a timeline are left alone.")
+                        }
                     }
                     Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.path)]) }
                 }
@@ -546,6 +673,12 @@ struct SettingsView: View {
             Text("Projects go in <folder>/<year>/YYYY-MM-DD Name/. Year folders are created when needed.")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
+            Text("Second copy").font(.headline)
+            row("Folder on another drive", Binding(get: { store.config.backupRoot ?? "" }, set: { store.config.backupRoot = $0.isEmpty ? nil : $0 }))
+            Text(backupNote).font(.caption).foregroundStyle(.secondary)
+            Divider()
+            PermissionsView()
+            Divider()
             Button("Reset layouts to defaults") {
                 store.config.types = Defaults.make().types
                 if store.type == nil { store.typeID = store.config.types.first?.id ?? "" }
@@ -553,13 +686,73 @@ struct SettingsView: View {
             Text("Config file: ~/Library/Application Support/Slate/config.json").font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: 560)
     }
+    private var backupNote: String {
+        switch store.backupState {
+        case .off: "Pick a folder on an external drive and every import is also copied there, checked the same way."
+        case .ready: "Connected. Imports are also copied here, in the same Photography and Videography folders."
+        case .sameDrive: "This folder is on the same drive as your projects, so it won't help if that drive fails."
+        case .missing: "Not connected right now. Imports still work, with one copy."
+        case .onCard: "This folder is on the card itself. Pick another drive."
+        }
+    }
     private func row(_ label: String, _ b: Binding<String>) -> some View {
         HStack {
-            TextField(label, text: b)
+            TextField(label, text: b, prompt: Text(label))
             Button("Choose…") {
-                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
+                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
                 if p.runModal() == .OK, let u = p.url { b.wrappedValue = u.path }
             }
+        }
+    }
+}
+
+/// What macOS lets Slate do, with the button that fixes each one.
+struct PermissionsView: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject private var notifier = Notifier.shared
+    @State private var captureOne: Access = .unknown
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Notifications").font(.headline)
+            Toggle("Tell me when an import finishes", isOn: $store.notifyFinished)
+            Toggle("Tell me when a card or mic is plugged in", isOn: $store.notifyCard)
+            Text("Problems are always reported.").font(.caption).foregroundStyle(.secondary)
+            Text("Permissions").font(.headline).padding(.top, 6)
+            row("Notifications", notifier.access, unknown: "Checking…") {
+                if notifier.access == .notAsked { notifier.ask() } else { SettingsPage.notifications() }
+            }
+            row("Memory cards and mics", store.cards.isEmpty ? .unknown : store.cardBlocked ? .off : .on,
+                unknown: "Put a card in to check. macOS asks the first time.") { SettingsPage.files() }
+            if store.hasCaptureOne {
+                row("Control Capture One", captureOne, unknown: "Open Capture One to check") {
+                    if captureOne == .notAsked { check(ask: true) } else { SettingsPage.automation() }
+                }
+            }
+        }
+        .onAppear { notifier.refresh(); check(ask: false) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in check(ask: false) }
+    }
+    private func check(ask: Bool) {
+        guard store.hasCaptureOne else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let a: Access
+            switch CaptureOne.access(ask: ask) {
+            case nil: a = .unknown
+            case noErr: a = .on
+            case OSStatus(errAEEventWouldRequireUserConsent): a = .notAsked
+            default: a = .off
+            }
+            DispatchQueue.main.async { captureOne = a }
+        }
+    }
+    private func row(_ name: String, _ a: Access, unknown: String, _ fix: @escaping () -> Void) -> some View {
+        HStack {
+            Image(systemName: a == .on ? "checkmark.circle.fill" : a == .off ? "xmark.circle.fill" : "questionmark.circle")
+                .foregroundStyle(a == .on ? Color.green : a == .off ? .red : .secondary)
+            Text(name)
+            Text(a == .on ? "Allowed" : a == .off ? "Off" : a == .notAsked ? "Not asked yet" : unknown).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if a != .on { Button(a == .notAsked ? "Allow…" : "Open System Settings", action: fix).secondaryAction() }
         }
     }
 }
@@ -574,18 +767,45 @@ struct IngestView: View {
             Text("Copies a camera card into a project's Media folder and checks every file. The card is never changed.")
                 .font(.caption).foregroundStyle(.secondary)
 
+            if let u = store.unfinished, !store.running {
+                HStack(alignment: .top) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(u.message).font(.callout)
+                    Spacer()
+                    Button("Dismiss") { store.dismissUnfinished() }.secondaryAction()
+                }
+                .padding(10).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.12)))
+            }
+
             if store.cards.isEmpty {
-                Text("No camera card found. Put the card in and it shows up here.").foregroundStyle(.secondary)
+                Text("No camera card or mic found. Plug it in and it shows up here.").foregroundStyle(.secondary)
                 Button("Look again") { store.refreshCards() }.secondaryAction()
             } else {
                 HStack {
                     Picker("Card", selection: $store.cardPath) {
-                        ForEach(store.cards) { Text($0.name).tag($0.path) }
+                        ForEach(store.cards) { Text($0.name + ($0.recorder ? "  🎙️" : "")).tag($0.path) }
                     }
-                    .onChange(of: store.cardPath) { store.cardFiles = []; store.skippedDays = []; store.scanCard() }
+                    .onChange(of: store.cardPath) { store.cardFiles = []; store.resetDays(); store.clearCheck(); store.scanCard() }
                     Button("Rescan") { store.scanCard() }.secondaryAction()
+                    Button("Safe to format?") { store.startCheck() }.secondaryAction()
+                        .disabled(store.running || store.scanning || store.cardFiles.isEmpty)
+                        .help("Looks for every file on the card in all your projects and compares them by checksum. Takes about as long as an import. Changes nothing.")
+                }
+                if !store.checkTitle.isEmpty {
+                    HStack(alignment: .top) {
+                        Image(systemName: store.checkOK ? "checkmark.seal.fill" : "exclamationmark.triangle.fill").foregroundStyle(store.checkOK ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) { Text(store.checkTitle).fontWeight(.semibold); Text(store.checkBody).font(.callout).fixedSize(horizontal: false, vertical: true) }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(10).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill((store.checkOK ? Color.green : .orange).opacity(0.12)))
                 }
                 Text(store.scanning ? "Reading the card…" : store.cardSummary).font(.callout)
+                if store.cardBlocked {
+                    HStack {
+                        Text("macOS isn't letting Slate read this card.").foregroundStyle(.orange)
+                        Button("Open System Settings") { SettingsPage.files() }.secondaryAction()
+                    }
+                }
                 dayPicker
 
                 Divider()
@@ -606,6 +826,7 @@ struct IngestView: View {
                     }
                     if let p = store.project { destinationPickers(p) }
                     Toggle("Check every file with a checksum (recommended, a bit slower)", isOn: $store.verify)
+                    secondCopyRow
                     Toggle("Eject the card when it finishes cleanly", isOn: $store.ejectAfter)
                     if store.hasCaptureOne, store.project?.photo != nil {
                         Toggle("Then open the Capture One catalog", isOn: $store.openAfterIngest)
@@ -615,19 +836,26 @@ struct IngestView: View {
                     }
                     if store.hasResolve, store.project?.video != nil {
                         Toggle("Then open the Resolve project and add the new clips", isOn: $store.resolveAfterIngest)
+                        if store.resolveAfterIngest && (!store.audios.isEmpty || store.project?.video.map { !ResolveApp.micFiles($0).isEmpty } == true) {
+                            Toggle("Also line up the mic audio with the clips, by sound", isOn: $store.syncMics)
+                        }
                     }
                     HStack {
                         Button("Start ingest") { store.startIngest() }
                             .primaryAction()
                             .keyboardShortcut(.defaultAction)
                             .disabled(store.running || store.scanning || store.pickedFiles.isEmpty)
-                        if store.running { Button("Stop") { store.cancelIngest() }.secondaryAction() }
+                        if store.running && !store.checking { Button("Stop") { store.cancelIngest() }.secondaryAction() }
                     }
                 }
             }
             // Outside the card check: the result has to stay on screen after the card is ejected or pulled out.
             Group {
                 if store.running {
+                    HStack {
+                        Text(store.phase).font(.callout)
+                        if store.checking { Button("Stop") { store.cancelIngest() }.secondaryAction() }
+                    }
                     ProgressView(value: Double(store.progress.bytesDone), total: Double(max(store.progress.bytesTotal, 1)))
                     Text("\(store.progress.filesDone) of \(store.progress.filesTotal) · \(store.progress.current)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -643,6 +871,19 @@ struct IngestView: View {
             }
         }
         .onAppear { store.refreshCards() }
+    }
+
+    @ViewBuilder private var secondCopyRow: some View {
+        switch store.backupState {
+        case .off:
+            HStack {
+                Text("One copy, on this Mac.").foregroundStyle(.secondary)
+                Button("Set up a second copy…") { store.page = .settings }.secondaryAction()
+            }
+        case .ready(let u), .sameDrive(let u): Toggle("Also make a second copy on \(u.path.replacingOccurrences(of: "/Volumes/", with: ""))", isOn: $store.secondCopy)
+        case .missing: Text("The second drive isn't connected: this import makes one copy.").foregroundStyle(.orange)
+        case .onCard: Text("The second-copy folder is on this card. Pick another drive in Settings.").foregroundStyle(.orange)
+        }
     }
 
     /// Only shown when the card holds more than one day.

@@ -22,6 +22,7 @@ struct CardFile: Hashable {
 struct Card: Identifiable, Hashable {
     var name: String
     var path: String
+    var recorder = false           // a mic or audio recorder instead of a camera
     var id: String { path }
 }
 
@@ -45,6 +46,7 @@ struct IngestResult {
     var bytes: Int64 = 0
     var cancelled = false
     var destinations: [URL] = []
+    var landed: [String: URL] = [:]     // relPath on the card -> where that file is now
 }
 
 enum Ingest {
@@ -58,7 +60,7 @@ enum Ingest {
 
     static func detectCards() -> [Card] {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.volumeIsRootFileSystemKey, .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey]
+        let keys: [URLResourceKey] = [.volumeIsRootFileSystemKey, .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey, .volumeTotalCapacityKey]
         guard let vols = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else { return [] }
         return vols.compactMap { u in
             let rv = try? u.resourceValues(forKeys: Set(keys))
@@ -68,9 +70,18 @@ enum Ingest {
             if rv?.volumeIsInternal == true && !removable { return nil }
             let camera = fm.fileExists(atPath: u.appendingPathComponent("DCIM").path)
                 || fm.fileExists(atPath: u.appendingPathComponent("PRIVATE/M4ROOT").path)
-            let recorder = !camera && rv?.volumeIsRemovable == true && hasAudio(u)
-            return camera || recorder ? Card(name: u.lastPathComponent, path: u.path) : nil
+            let recorder = !camera && isRecorder(u, removable: rv?.volumeIsRemovable == true, ejectable: rv?.volumeIsEjectable == true,
+                                                 capacity: rv?.volumeTotalCapacity ?? .max)
+            return camera || recorder ? Card(name: u.lastPathComponent, path: u.path, recorder: recorder) : nil
         }
+    }
+
+    /// Wireless mics with their own storage (DJI Mic 2: 8 GB, folder DJI_Audio_001) plug in over USB and may not call themselves
+    /// "removable". Small ejectable drives with sound on them count too; a big external drive with music on it doesn't.
+    static func isRecorder(_ root: URL, removable: Bool, ejectable: Bool, capacity: Int) -> Bool {
+        let top = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        if top.contains(where: { $0.uppercased().hasPrefix("DJI_AUDIO") }) { return true }
+        return (removable || (ejectable && capacity <= 64_000_000_000)) && hasAudio(root)
     }
 
     /// Audio recorders have no DCIM folder; look a few levels down for sound files.
@@ -190,12 +201,12 @@ enum Ingest {
         }
     }
 
-    static func sha256(of url: URL, cancelled: () -> Bool = { false }) throws -> [UInt8] {
+    static func sha256(of url: URL, cancelled: () -> Bool = { false }, chunk: (Int64) -> Void = { _ in }) throws -> [UInt8] {
         let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
         var hasher = SHA256()
         while try nextChunk(h, { d in
             if cancelled() { throw Cancelled() }
-            hasher.update(data: d)
+            hasher.update(data: d); chunk(Int64(d.count))
         }) {}
         return Array(hasher.finalize())
     }
@@ -293,12 +304,13 @@ enum Ingest {
                     target = aside.appendingPathComponent(name)
                 }
                 if f.kind != .info { landed[f.relPath] = target.deletingLastPathComponent() }
-                if alreadyThere { res.skipped += 1; p.filesDone += 1; p.bytesDone += f.size; progress(p); continue }
+                if alreadyThere { res.landed[f.relPath] = target; res.skipped += 1; p.filesDone += 1; p.bytesDone += f.size; progress(p); continue }
                 let before = p.bytesDone
                 try copyOne(f, to: target, verify: options.verify, cancelled: cancelled) { n in
                     p.bytesDone += n; progress(p)
                 }
                 p.bytesDone = before + f.size
+                res.landed[f.relPath] = target
                 res.copied += 1; res.bytes += f.size
                 if f.kind == .info { res.infoCopied += 1 }
                 if copyNumber > 0 { res.conflicts += 1 }
@@ -313,6 +325,27 @@ enum Ingest {
         }
         res.destinations = dests.sorted { $0.path < $1.path }
         return res
+    }
+
+    /// What the "import finished" notification says. nil = nothing to tell (Stop was pressed).
+    static func notice(_ r: IngestResult, project: String, verified: Bool, leftOnCard: Int,
+                       second: IngestResult? = nil, driveMissing: Bool = false) -> (title: String, body: String, problem: Bool)? {
+        if r.cancelled || second?.cancelled == true { return nil }
+        if !r.failed.isEmpty {
+            return ("Import had problems", "\(project): \(r.failed.count) file\(r.failed.count == 1 ? "" : "s") failed. Don't format the card, open Slate to see which.", true)
+        }
+        if r.unrouted > 0 {
+            return ("Some files were not copied", "\(project) has no folder for \(r.unrouted) file\(r.unrouted == 1 ? "" : "s"). They are only on the card.", true)
+        }
+        if let s = second, !s.failed.isEmpty {
+            return ("Second copy had problems", "\(project) is on this Mac, but \(s.failed.count) file\(s.failed.count == 1 ? "" : "s") didn't reach the second drive. Open Slate to see which.", true)
+        }
+        var b = "\(project): \(r.copied) copied" + String(format: " (%.1f GB)", Double(r.bytes) / 1_000_000_000)
+        if r.skipped > 0 { b += ", \(r.skipped) already there" }
+        b += verified ? ", all checked." : ". Checksum was off."
+        if second != nil { b += " Second copy made." } else if driveMissing { b += " One copy only: the second drive isn't connected." }
+        if leftOnCard > 0 { b += " \(leftOnCard) file\(leftOnCard == 1 ? "" : "s") from unticked days \(leftOnCard == 1 ? "was" : "were") not copied here." }
+        return ("Import finished", b, false)
     }
 
     /// Append-only note in the project's Saves folder: proof of what came from which card.
