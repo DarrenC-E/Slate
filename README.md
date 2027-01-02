@@ -10,6 +10,8 @@ checks every file. It can also set up the matching Capture One catalog and DaVin
 
 It is free, open source and has no dependencies. Nothing is uploaded: it makes no network connections and has no account.
 
+![New project: pick a type, type a name, and see the folders before they are made](docs/new-project.png)
+
 **Who it is for:** anyone who shoots photo and video alone or in a small team, and is tired of making folders by hand, wondering whether a card was
 fully copied, or finding three different layouts in last year's projects.
 
@@ -31,6 +33,24 @@ fully copied, or finding three different layouts in last year's projects.
 3. **While it copies:** Slate checks each file, keeps the Mac awake and tells you when it is done.
 4. **Edit:** the catalog or Resolve project is already pointed at the right folders, so exports land in `Exports/`.
 5. **Before you reuse the card:** run *Safe to format?*.
+
+## Screenshots
+
+*The projects and clients shown are made up.*
+
+**Ingest card:** pick the days and the project, and choose what happens afterwards.
+
+![Ingest card page with a camera card, two shooting days and the project it goes into](docs/ingest.png)
+
+**Safe to format?** confirms that everything on the card is in your projects, and on the second drive.
+
+![Green Safe to format result after checking 24 files](docs/safe-to-format.png)
+
+**Recent:** open a project in Capture One or Resolve, or show it in Finder.
+
+![List of recent projects with Capture One, Resolve and Reveal buttons](docs/recent.png)
+
+## Folder example
 
 A photo project looks like this:
 
